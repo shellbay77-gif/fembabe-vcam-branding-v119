@@ -2,7 +2,7 @@
 #import <objc/runtime.h>
 
 static IMP originalButtonSetTitle;
-static IMP originalLabelSetText;
+static IMP originalVersionViewDidAppear;
 
 static UIColor *FemBabePurple(void) {
     return [UIColor colorWithRed:0.59 green:0.22 blue:0.91 alpha:1.0];
@@ -14,11 +14,6 @@ static NSString *FemBabeTitle(NSString *title) {
     if ([title hasPrefix:@"UFATM APP"]) {
         title = [@"FemBabeCam" stringByAppendingString:[title substringFromIndex:9]];
     }
-    for (NSString *version in @[@"0.0.2-52.7", @"0.0.2-52", @"0.0.3-101", @"1.1.8"]) {
-        if ([title containsString:version]) {
-            title = [title stringByReplacingOccurrencesOfString:version withString:@"v1.1.9"];
-        }
-    }
     return title;
 }
 
@@ -28,10 +23,6 @@ static void brandedSetTitle(UIButton *button, SEL command, NSString *title, UICo
     if ([title isEqualToString:@"UF"]) {
         button.backgroundColor = FemBabePurple();
     }
-}
-
-static void brandedSetText(UILabel *label, SEL command, NSString *text) {
-    ((void (*)(id, SEL, NSString *))originalLabelSetText)(label, command, FemBabeTitle(text));
 }
 
 static void brandExistingViews(UIView *view) {
@@ -53,6 +44,22 @@ static void brandExistingViews(UIView *view) {
     }
 }
 
+static void labelVersionInView(UIView *view) {
+    if ([view isKindOfClass:UILabel.class]) {
+        UILabel *label = (UILabel *)view;
+        if ([label.text isEqualToString:@"FemBabeCam  v0.0.2-52"] ||
+            [label.text isEqualToString:@"FemBabeCam  v0.0.2-52.7"]) {
+            label.text = @"FemBabeCam  v1.1.9";
+        }
+    }
+    for (UIView *subview in view.subviews) labelVersionInView(subview);
+}
+
+static void brandedVersionViewDidAppear(UIViewController *controller, SEL command, BOOL animated) {
+    ((void (*)(id, SEL, BOOL))originalVersionViewDidAppear)(controller, command, animated);
+    labelVersionInView(controller.view);
+}
+
 static void brandExistingWindows(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
@@ -67,8 +74,11 @@ __attribute__((constructor)) static void initializeBranding(void) {
         Method buttonMethod = class_getInstanceMethod(UIButton.class, @selector(setTitle:forState:));
         originalButtonSetTitle = method_setImplementation(buttonMethod, (IMP)brandedSetTitle);
 
-        Method labelMethod = class_getInstanceMethod(UILabel.class, @selector(setText:));
-        originalLabelSetText = method_setImplementation(labelMethod, (IMP)brandedSetText);
+        Class versionController = NSClassFromString(@"iMswGsfawYfewewUfdsmn");
+        Method appearanceMethod = class_getInstanceMethod(versionController, @selector(viewDidAppear:));
+        if (appearanceMethod) {
+            originalVersionViewDidAppear = method_setImplementation(appearanceMethod, (IMP)brandedVersionViewDidAppear);
+        }
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             brandExistingWindows();
