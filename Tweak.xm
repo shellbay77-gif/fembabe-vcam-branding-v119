@@ -1,8 +1,10 @@
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 static IMP originalButtonSetTitle;
 static IMP originalLabelSetText;
+static const void *FemBabeExpiryTransition = &FemBabeExpiryTransition;
 
 static UIColor *FemBabePurple(void) {
     return [UIColor colorWithRed:0.59 green:0.22 blue:0.91 alpha:1.0];
@@ -44,8 +46,44 @@ static void brandExistingViews(UIView *view) {
     }
 }
 
+static UIViewController *FemBabeControllerForLabel(UILabel *label) {
+    Class controllerClass = NSClassFromString(@"iMswGsfawYfewewUfdsmn");
+    if (!controllerClass) return nil;
+    UIResponder *responder = label;
+    while ((responder = responder.nextResponder)) {
+        if ([responder isKindOfClass:controllerClass]) return (UIViewController *)responder;
+    }
+    return nil;
+}
+
+static void FemBabeEnforceExpiry(UILabel *label, NSString *text) {
+    if (label.tag != 0x405) return;
+    UIViewController *controller = FemBabeControllerForLabel(label);
+    if (!controller) return;
+
+    if (![text hasSuffix:@"license expired"]) {
+        objc_setAssociatedObject(controller, FemBabeExpiryTransition, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if ([objc_getAssociatedObject(controller, FemBabeExpiryTransition) boolValue]) return;
+    if (!controller.isViewLoaded || controller.view.window == nil ||
+        ![controller respondsToSelector:@selector(logout:)]) return;
+
+    objc_setAssociatedObject(controller, FemBabeExpiryTransition, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak UILabel *weakLabel = label;
+    __weak UIViewController *weakController = controller;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UILabel *strongLabel = weakLabel;
+        UIViewController *strongController = weakController;
+        if (!strongLabel || !strongController || strongController.view.window == nil ||
+            ![strongLabel.text hasSuffix:@"license expired"]) return;
+        ((void (*)(id, SEL, id))objc_msgSend)(strongController, @selector(logout:), nil);
+    });
+}
+
 static void brandedSetText(UILabel *label, SEL command, NSString *text) {
     ((void (*)(id, SEL, NSString *))originalLabelSetText)(label, command, FemBabeTitle(text));
+    FemBabeEnforceExpiry(label, text);
 }
 
 static void brandExistingWindows(void) {
