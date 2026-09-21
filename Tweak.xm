@@ -57,14 +57,9 @@ static UIViewController *FemBabeControllerForLabel(UILabel *label) {
 }
 
 static void FemBabeEnforceExpiry(UILabel *label, NSString *text) {
-    if (label.tag != 0x405) return;
+    if (![text hasSuffix:@"license expired"]) return;
     UIViewController *controller = FemBabeControllerForLabel(label);
     if (!controller) return;
-
-    if (![text hasSuffix:@"license expired"]) {
-        objc_setAssociatedObject(controller, FemBabeExpiryTransition, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
     if ([objc_getAssociatedObject(controller, FemBabeExpiryTransition) boolValue]) return;
     if (!controller.isViewLoaded || controller.view.window == nil ||
         ![controller respondsToSelector:@selector(logout:)]) return;
