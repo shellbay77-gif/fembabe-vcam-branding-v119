@@ -6,7 +6,7 @@
 static IMP originalButtonSetTitle;
 static IMP originalLabelSetText;
 static IMP originalStartHeartbeat;
-static const void *FemBabeExpiryTimer = &FemBabeExpiryTimer;
+static NSTimer *femBabeExpiryTimer;
 
 static UIColor *FemBabePurple(void) {
     return [UIColor colorWithRed:0.59 green:0.22 blue:0.91 alpha:1.0];
@@ -86,15 +86,32 @@ static void FemBabeExpireSession(UIViewController *controller, NSString *expecte
     }
 }
 
-static void FemBabeScheduleExpiry(UIViewController *controller) {
-    NSTimer *oldTimer = objc_getAssociatedObject(controller, FemBabeExpiryTimer);
-    [oldTimer invalidate];
-    objc_setAssociatedObject(controller, FemBabeExpiryTimer, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static NSDate *FemBabeParseExpiration(UIViewController *controller, NSString *text) {
+    if (controller && [controller respondsToSelector:@selector(parseSessionExp:)]) {
+        NSDate *date = ((id (*)(id, SEL, id))objc_msgSend)(controller, @selector(parseSessionExp:), text);
+        if ([date isKindOfClass:NSDate.class]) return date;
+    }
+    NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];
+    formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+    NSDate *date = [formatter dateFromString:text];
+    if (date) return date;
+    formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime;
+    return [formatter dateFromString:text];
+}
 
+static void FemBabeScheduleExpiry(UIViewController *controller, NSUInteger attempt) {
     NSString *expirationText = [FemBabeSessionExpiration() copy];
-    if (!expirationText.length || ![controller respondsToSelector:@selector(parseSessionExp:)]) return;
-    NSDate *expiration = ((id (*)(id, SEL, id))objc_msgSend)(controller, @selector(parseSessionExp:), expirationText);
-    if (![expiration isKindOfClass:NSDate.class]) return;
+    if (!expirationText.length) {
+        if (attempt < 40) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            FemBabeScheduleExpiry(controller, attempt + 1);
+        });
+        return;
+    }
+    NSDate *expiration = FemBabeParseExpiration(controller, expirationText);
+    if (!expiration) return;
+
+    [femBabeExpiryTimer invalidate];
+    femBabeExpiryTimer = nil;
 
     NSTimeInterval delay = expiration.timeIntervalSinceNow;
     __weak UIViewController *weakController = controller;
@@ -106,15 +123,15 @@ static void FemBabeScheduleExpiry(UIViewController *controller) {
         return;
     }
 
-    NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(__unused NSTimer *firedTimer) {
+    femBabeExpiryTimer = [[NSTimer alloc] initWithFireDate:expiration interval:0 repeats:NO block:^(__unused NSTimer *firedTimer) {
         expire();
     }];
-    objc_setAssociatedObject(controller, FemBabeExpiryTimer, timer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [[NSRunLoop mainRunLoop] addTimer:femBabeExpiryTimer forMode:NSRunLoopCommonModes];
 }
 
 static void brandedStartHeartbeat(UIViewController *controller, SEL command) {
     ((void (*)(id, SEL))originalStartHeartbeat)(controller, command);
-    FemBabeScheduleExpiry(controller);
+    FemBabeScheduleExpiry(controller, 0);
 }
 
 static BOOL installExpiryHook(void) {
@@ -125,6 +142,7 @@ static BOOL installExpiryHook(void) {
     if (!method) return NO;
     originalStartHeartbeat = method_setImplementation(method, (IMP)brandedStartHeartbeat);
     installed = originalStartHeartbeat != NULL;
+    if (installed) FemBabeScheduleExpiry(nil, 0);
     return installed;
 }
 
