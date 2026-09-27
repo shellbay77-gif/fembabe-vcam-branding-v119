@@ -2,10 +2,11 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-extern "C" void MSHookMessageEx(Class cls, SEL selector, IMP replacement, IMP *original);
+typedef void (*FemBabeHookMessageFunction)(Class, SEL, IMP, IMP *);
 
 typedef int (*EncodePhotoIMP)(id, SEL, int, CVPixelBufferRef, CMVideoDimensions,
                               uint32_t, id, id, id, id, CGRect, BOOL, id *, id *, int64_t *);
@@ -132,6 +133,8 @@ static void FemBabeNewAuxMedia(id self, SEL command, id input,
 static BOOL FemBabeInstallStillSDRHooks(void) {
     static BOOL installed;
     if (installed) return YES;
+    FemBabeHookMessageFunction hookMessage = (FemBabeHookMessageFunction)dlsym(RTLD_DEFAULT, "MSHookMessageEx");
+    if (!hookMessage) return NO;
     Class controllerClass = NSClassFromString(@"BWPhotoEncoderController");
     if (!controllerClass) return NO;
 
@@ -142,15 +145,15 @@ static BOOL FemBabeInstallStillSDRHooks(void) {
     SEL newAuxSelector = NSSelectorFromString(@"inputReceivedNewAuxMedia:auxSbuf:attachedMediaKey:primaryImageMetadata:processingFlags:");
 
     if (!class_getInstanceMethod(controllerClass, encodeSelector)) return NO;
-    MSHookMessageEx(controllerClass, encodeSelector, (IMP)FemBabeEncodePhoto, (IMP *)&originalEncodePhoto);
+    hookMessage(controllerClass, encodeSelector, (IMP)FemBabeEncodePhoto, (IMP *)&originalEncodePhoto);
     if (class_getInstanceMethod(controllerClass, auxSelector))
-        MSHookMessageEx(controllerClass, auxSelector, (IMP)FemBabeAuxImages, (IMP *)&originalAuxImages);
+        hookMessage(controllerClass, auxSelector, (IMP)FemBabeAuxImages, (IMP *)&originalAuxImages);
     if (class_getInstanceMethod(controllerClass, gainMapSelector))
-        MSHookMessageEx(controllerClass, gainMapSelector, (IMP)FemBabeGainMap, (IMP *)&originalGainMap);
+        hookMessage(controllerClass, gainMapSelector, (IMP)FemBabeGainMap, (IMP *)&originalGainMap);
     if (class_getInstanceMethod(controllerClass, gainMapMetadataSelector))
-        MSHookMessageEx(controllerClass, gainMapMetadataSelector, (IMP)FemBabeGainMapMetadata, (IMP *)&originalGainMapMetadata);
+        hookMessage(controllerClass, gainMapMetadataSelector, (IMP)FemBabeGainMapMetadata, (IMP *)&originalGainMapMetadata);
     if (class_getInstanceMethod(controllerClass, newAuxSelector))
-        MSHookMessageEx(controllerClass, newAuxSelector, (IMP)FemBabeNewAuxMedia, (IMP *)&originalNewAuxMedia);
+        hookMessage(controllerClass, newAuxSelector, (IMP)FemBabeNewAuxMedia, (IMP *)&originalNewAuxMedia);
     installed = originalEncodePhoto != NULL;
     return installed;
 }
