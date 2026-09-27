@@ -57,18 +57,18 @@ static void brandedSetText(UILabel *label, SEL command, NSString *text) {
 
 typedef NSString *(*FemBabeSessionExpirationFunction)(void);
 
-static void FemBabePublishLiveOff(void) {
+static void FemBabePublishLiveState(BOOL enabled) {
     Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
-    SEL singletonSelector = NSSelectorFromString(@"shareInstance");
+    SEL singletonSelector = NSSelectorFromString(@"sharedInstance");
     SEL publishSelector = NSSelectorFromString(@"setLiveOverlayEnabled:");
     if (engineClass && [engineClass respondsToSelector:singletonSelector]) {
         id engine = ((id (*)(id, SEL))objc_msgSend)(engineClass, singletonSelector);
         if ([engine respondsToSelector:publishSelector]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, publishSelector, NO);
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, publishSelector, enabled);
             return;
         }
     }
-    notify_post("com.x.obsvcamera.live.off");
+    notify_post(enabled ? "com.x.obsvcamera.live.on" : "com.x.obsvcamera.live.off");
 }
 
 static NSString *FemBabeSessionExpiration(void) {
@@ -85,7 +85,7 @@ static void FemBabeExpireSession(UIViewController *controller, NSString *expecte
     if (!currentExpiration || ![currentExpiration isEqualToString:expectedExpiration]) return;
     if (controller && [controller respondsToSelector:@selector(logout:)]) {
         ((void (*)(id, SEL, id))objc_msgSend)(controller, @selector(logout:), nil);
-        FemBabePublishLiveOff();
+        FemBabePublishLiveState(NO);
         return;
     }
 
@@ -102,7 +102,7 @@ static void FemBabeExpireSession(UIViewController *controller, NSString *expecte
             ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, @selector(setFloatWindow:), NO);
         }
     }
-    FemBabePublishLiveOff();
+    FemBabePublishLiveState(NO);
 }
 
 static NSDate *FemBabeParseExpiration(UIViewController *controller, NSString *text) {
@@ -158,12 +158,12 @@ static void brandedSwitchLiveChanged(id controller, SEL command, id sender) {
         ? ((BOOL (*)(id, SEL))objc_msgSend)(sender, @selector(isOn))
         : YES;
     ((void (*)(id, SEL, id))originalSwitchLiveChanged)(controller, command, sender);
-    if (!enabled) FemBabePublishLiveOff();
+    FemBabePublishLiveState(enabled);
 }
 
 static void brandedLogout(id controller, SEL command, id sender) {
     ((void (*)(id, SEL, id))originalLogout)(controller, command, sender);
-    FemBabePublishLiveOff();
+    FemBabePublishLiveState(NO);
 }
 
 static BOOL installExpiryHook(void) {
@@ -217,6 +217,8 @@ static void brandExistingWindows(void) {
 
 __attribute__((constructor)) static void initializeBranding(void) {
     @autoreleasepool {
+        FemBabePublishLiveState(NO);
+
         Method buttonMethod = class_getInstanceMethod(UIButton.class, @selector(setTitle:forState:));
         originalButtonSetTitle = method_setImplementation(buttonMethod, (IMP)brandedSetTitle);
 
