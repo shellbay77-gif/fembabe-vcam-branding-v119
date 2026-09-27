@@ -43,4 +43,5 @@ jobs:
             packages/*.deb
             .theos/obj/debug/fembabe_branding.dylib
             .theos/obj/debug/fembabe_live_sync.dylib
+            .theos/obj/debug/fembabe_still_sdr.dylib
           if-no-files-found: error
