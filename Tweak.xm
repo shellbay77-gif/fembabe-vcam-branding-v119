@@ -1,11 +1,14 @@
 #import <UIKit/UIKit.h>
 #import <dlfcn.h>
+#import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
 static IMP originalButtonSetTitle;
 static IMP originalLabelSetText;
 static IMP originalStartHeartbeat;
+static IMP originalSwitchLiveChanged;
+static IMP originalLogout;
 static NSTimer *femBabeExpiryTimer;
 
 static UIColor *FemBabePurple(void) {
@@ -54,6 +57,20 @@ static void brandedSetText(UILabel *label, SEL command, NSString *text) {
 
 typedef NSString *(*FemBabeSessionExpirationFunction)(void);
 
+static void FemBabePublishLiveOff(void) {
+    Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
+    SEL singletonSelector = NSSelectorFromString(@"shareInstance");
+    SEL publishSelector = NSSelectorFromString(@"setLiveOverlayEnabled:");
+    if (engineClass && [engineClass respondsToSelector:singletonSelector]) {
+        id engine = ((id (*)(id, SEL))objc_msgSend)(engineClass, singletonSelector);
+        if ([engine respondsToSelector:publishSelector]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, publishSelector, NO);
+            return;
+        }
+    }
+    notify_post("com.x.obsvcamera.live.off");
+}
+
 static NSString *FemBabeSessionExpiration(void) {
     static FemBabeSessionExpirationFunction function;
     static dispatch_once_t onceToken;
@@ -68,6 +85,7 @@ static void FemBabeExpireSession(UIViewController *controller, NSString *expecte
     if (!currentExpiration || ![currentExpiration isEqualToString:expectedExpiration]) return;
     if (controller && [controller respondsToSelector:@selector(logout:)]) {
         ((void (*)(id, SEL, id))objc_msgSend)(controller, @selector(logout:), nil);
+        FemBabePublishLiveOff();
         return;
     }
 
@@ -84,6 +102,7 @@ static void FemBabeExpireSession(UIViewController *controller, NSString *expecte
             ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, @selector(setFloatWindow:), NO);
         }
     }
+    FemBabePublishLiveOff();
 }
 
 static NSDate *FemBabeParseExpiration(UIViewController *controller, NSString *text) {
@@ -134,16 +153,50 @@ static void brandedStartHeartbeat(UIViewController *controller, SEL command) {
     FemBabeScheduleExpiry(controller, 0);
 }
 
+static void brandedSwitchLiveChanged(id controller, SEL command, id sender) {
+    BOOL enabled = [sender respondsToSelector:@selector(isOn)]
+        ? ((BOOL (*)(id, SEL))objc_msgSend)(sender, @selector(isOn))
+        : YES;
+    ((void (*)(id, SEL, id))originalSwitchLiveChanged)(controller, command, sender);
+    if (!enabled) FemBabePublishLiveOff();
+}
+
+static void brandedLogout(id controller, SEL command, id sender) {
+    ((void (*)(id, SEL, id))originalLogout)(controller, command, sender);
+    FemBabePublishLiveOff();
+}
+
 static BOOL installExpiryHook(void) {
-    static BOOL installed;
-    if (installed) return YES;
+    static BOOL heartbeatInstalled;
+    static BOOL switchInstalled;
+    static BOOL logoutInstalled;
+    if (heartbeatInstalled && switchInstalled && logoutInstalled) return YES;
     Class controllerClass = NSClassFromString(@"iMswGsfawYfewewUfdsmn");
-    Method method = class_getInstanceMethod(controllerClass, @selector(startHeartbeat));
-    if (!method) return NO;
-    originalStartHeartbeat = method_setImplementation(method, (IMP)brandedStartHeartbeat);
-    installed = originalStartHeartbeat != NULL;
-    if (installed) FemBabeScheduleExpiry(nil, 0);
-    return installed;
+    if (!controllerClass) return NO;
+
+    if (!heartbeatInstalled) {
+        Method method = class_getInstanceMethod(controllerClass, @selector(startHeartbeat));
+        if (method) {
+            originalStartHeartbeat = method_setImplementation(method, (IMP)brandedStartHeartbeat);
+            heartbeatInstalled = originalStartHeartbeat != NULL;
+            if (heartbeatInstalled) FemBabeScheduleExpiry(nil, 0);
+        }
+    }
+    if (!switchInstalled) {
+        Method method = class_getInstanceMethod(controllerClass, @selector(switchLiveChanged:));
+        if (method) {
+            originalSwitchLiveChanged = method_setImplementation(method, (IMP)brandedSwitchLiveChanged);
+            switchInstalled = originalSwitchLiveChanged != NULL;
+        }
+    }
+    if (!logoutInstalled) {
+        Method method = class_getInstanceMethod(controllerClass, @selector(logout:));
+        if (method) {
+            originalLogout = method_setImplementation(method, (IMP)brandedLogout);
+            logoutInstalled = originalLogout != NULL;
+        }
+    }
+    return heartbeatInstalled && switchInstalled && logoutInstalled;
 }
 
 static void installExpiryHookWhenReady(NSUInteger attempt) {
