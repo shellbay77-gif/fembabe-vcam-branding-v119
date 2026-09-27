@@ -17,7 +17,7 @@ static NSString *FemBabeTitle(NSString *title) {
     if ([title hasPrefix:@"UFATM APP"]) {
         title = [@"FemBabeCam" stringByAppendingString:[title substringFromIndex:9]];
     }
-    if ([title isEqualToString:@"FemBabeCam  v0.0.2-52"]) return @"FemBabeCam  v1.2.0";
+    if ([title isEqualToString:@"FemBabeCam  v0.0.2-52"]) return @"FemBabeCam  v1.2.1";
     return title;
 }
 
