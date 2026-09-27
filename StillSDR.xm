@@ -5,7 +5,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-extern void MSHookMessageEx(Class cls, SEL selector, IMP replacement, IMP *original);
+extern "C" void MSHookMessageEx(Class cls, SEL selector, IMP replacement, IMP *original);
 
 typedef int (*EncodePhotoIMP)(id, SEL, int, CVPixelBufferRef, CMVideoDimensions,
                               uint32_t, id, id, id, id, CGRect, BOOL, id *, id *, int64_t *);
