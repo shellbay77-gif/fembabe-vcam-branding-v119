@@ -18,6 +18,7 @@ fembabe_live_sync_LDFLAGS = -fobjc-arc
 
 fembabe_still_sdr_FILES = StillSDR.xm
 fembabe_still_sdr_FRAMEWORKS = Foundation CoreGraphics CoreImage CoreMedia CoreVideo
+fembabe_still_sdr_LIBRARIES = substrate
 fembabe_still_sdr_CFLAGS = -fobjc-arc -O2
 fembabe_still_sdr_LDFLAGS = -fobjc-arc
 
