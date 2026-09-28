@@ -14,14 +14,14 @@ typedef void (*AuxImagesIMP)(id, SEL, int, CMSampleBufferRef, id, id, uint32_t, 
 typedef BOOL (*GainMapIMP)(id, SEL, int, CMSampleBufferRef, CMVideoDimensions, double, int64_t);
 typedef BOOL (*GainMapMetadataIMP)(id, SEL, int, CMSampleBufferRef, int64_t);
 typedef void (*NewAuxMediaIMP)(id, SEL, id, CMSampleBufferRef, id, id, uint32_t);
-typedef CVPixelBufferRef (*Create90ImageBufferIMP)(id, SEL, CVPixelBufferRef);
+typedef void (*SetYUVSampleBufferIMP)(id, SEL, CMSampleBufferRef);
 
 static EncodePhotoIMP originalEncodePhoto;
 static AuxImagesIMP originalAuxImages;
 static GainMapIMP originalGainMap;
 static GainMapMetadataIMP originalGainMapMetadata;
 static NewAuxMediaIMP originalNewAuxMedia;
-static Create90ImageBufferIMP originalCreate90ImageBuffer;
+static SetYUVSampleBufferIMP originalSetYUVSampleBuffer;
 static CVPixelBufferRef latestVirtualFrame;
 static NSObject *frameLock;
 
@@ -53,10 +53,11 @@ static CVPixelBufferRef FemBabeCopyVirtualFrame(void) {
     }
 }
 
-static CVPixelBufferRef FemBabeCreate90ImageBuffer(id self, SEL command, CVPixelBufferRef source) {
-    CVPixelBufferRef result = originalCreate90ImageBuffer(self, command, source);
-    if (result && FemBabeVirtualLiveEnabled()) FemBabeCacheVirtualFrame(result);
-    return result;
+static void FemBabeSetYUVSampleBuffer(id self, SEL command, CMSampleBufferRef sampleBuffer) {
+    originalSetYUVSampleBuffer(self, command, sampleBuffer);
+    if (!sampleBuffer || !FemBabeVirtualLiveEnabled()) return;
+    CVPixelBufferRef frame = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (frame) FemBabeCacheVirtualFrame(frame);
 }
 
 static CVPixelBufferRef FemBabeCreateSDRBuffer(CVPixelBufferRef source, size_t width, size_t height) {
@@ -183,12 +184,12 @@ static BOOL FemBabeInstallStillSDRHooks(void) {
     SEL gainMapSelector = NSSelectorFromString(@"_addGainMapForEncodingScheme:sampleBuffer:outputDimensions:primaryOutputAspectRatio:parentImageHandle:");
     SEL gainMapMetadataSelector = NSSelectorFromString(@"_addGainMapMetadataForEncodingScheme:sampleBuffer:parentImageHandle:");
     SEL newAuxSelector = NSSelectorFromString(@"inputReceivedNewAuxMedia:auxSbuf:attachedMediaKey:primaryImageMetadata:processingFlags:");
-    SEL create90Selector = NSSelectorFromString(@"create90ImageBuffer:");
+    SEL setYUVSelector = NSSelectorFromString(@"setYUVSampleBuffer:");
 
     if (!class_getInstanceMethod(controllerClass, encodeSelector) ||
-        !class_getInstanceMethod(engineClass, create90Selector)) return NO;
-    hookMessage(engineClass, create90Selector, (IMP)FemBabeCreate90ImageBuffer,
-                (IMP *)&originalCreate90ImageBuffer);
+        !class_getInstanceMethod(engineClass, setYUVSelector)) return NO;
+    hookMessage(engineClass, setYUVSelector, (IMP)FemBabeSetYUVSampleBuffer,
+                (IMP *)&originalSetYUVSampleBuffer);
     hookMessage(controllerClass, encodeSelector, (IMP)FemBabeEncodePhoto, (IMP *)&originalEncodePhoto);
     if (class_getInstanceMethod(controllerClass, auxSelector))
         hookMessage(controllerClass, auxSelector, (IMP)FemBabeAuxImages, (IMP *)&originalAuxImages);
@@ -198,7 +199,7 @@ static BOOL FemBabeInstallStillSDRHooks(void) {
         hookMessage(controllerClass, gainMapMetadataSelector, (IMP)FemBabeGainMapMetadata, (IMP *)&originalGainMapMetadata);
     if (class_getInstanceMethod(controllerClass, newAuxSelector))
         hookMessage(controllerClass, newAuxSelector, (IMP)FemBabeNewAuxMedia, (IMP *)&originalNewAuxMedia);
-    installed = originalEncodePhoto != NULL && originalCreate90ImageBuffer != NULL;
+    installed = originalEncodePhoto != NULL && originalSetYUVSampleBuffer != NULL;
     return installed;
 }
 
