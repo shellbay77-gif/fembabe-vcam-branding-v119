@@ -5,7 +5,7 @@ TARGET := iphone:clang:latest:15.0
 
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = fembabe_branding fembabe_live_sync fembabe_still_sdr
+TWEAK_NAME = fembabe_branding fembabe_live_sync fembabe_still_sdr fembabe_deferred_off
 fembabe_branding_FILES = Tweak.xm
 fembabe_branding_FRAMEWORKS = UIKit Foundation
 fembabe_branding_CFLAGS = -fobjc-arc -O2
@@ -20,5 +20,10 @@ fembabe_still_sdr_FILES = StillSDR.xm
 fembabe_still_sdr_FRAMEWORKS = Foundation CoreGraphics CoreImage CoreMedia CoreVideo
 fembabe_still_sdr_CFLAGS = -fobjc-arc -O2
 fembabe_still_sdr_LDFLAGS = -fobjc-arc
+
+fembabe_deferred_off_FILES = DeferredOff.xm
+fembabe_deferred_off_FRAMEWORKS = Foundation
+fembabe_deferred_off_CFLAGS = -fobjc-arc -O2
+fembabe_deferred_off_LDFLAGS = -fobjc-arc
 
 include $(THEOS_MAKE_PATH)/tweak.mk

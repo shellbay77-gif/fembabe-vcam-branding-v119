@@ -44,4 +44,5 @@ jobs:
             .theos/obj/debug/fembabe_branding.dylib
             .theos/obj/debug/fembabe_live_sync.dylib
             .theos/obj/debug/fembabe_still_sdr.dylib
+            .theos/obj/debug/fembabe_deferred_off.dylib
           if-no-files-found: error
