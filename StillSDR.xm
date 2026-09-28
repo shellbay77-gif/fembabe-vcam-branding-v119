@@ -14,12 +14,16 @@ typedef void (*AuxImagesIMP)(id, SEL, int, CMSampleBufferRef, id, id, uint32_t, 
 typedef BOOL (*GainMapIMP)(id, SEL, int, CMSampleBufferRef, CMVideoDimensions, double, int64_t);
 typedef BOOL (*GainMapMetadataIMP)(id, SEL, int, CMSampleBufferRef, int64_t);
 typedef void (*NewAuxMediaIMP)(id, SEL, id, CMSampleBufferRef, id, id, uint32_t);
+typedef CVPixelBufferRef (*Create90ImageBufferIMP)(id, SEL, CVPixelBufferRef);
 
 static EncodePhotoIMP originalEncodePhoto;
 static AuxImagesIMP originalAuxImages;
 static GainMapIMP originalGainMap;
 static GainMapMetadataIMP originalGainMapMetadata;
 static NewAuxMediaIMP originalNewAuxMedia;
+static Create90ImageBufferIMP originalCreate90ImageBuffer;
+static CVPixelBufferRef latestVirtualFrame;
+static NSObject *frameLock;
 
 static BOOL FemBabeVirtualLiveEnabled(void) {
     Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
@@ -31,11 +35,32 @@ static BOOL FemBabeVirtualLiveEnabled(void) {
     return ((BOOL (*)(id, SEL))objc_msgSend)(engine, liveSelector);
 }
 
-static CVPixelBufferRef FemBabeCreateSDRBuffer(CVPixelBufferRef source) {
-    if (!source) return NULL;
+static void FemBabeCacheVirtualFrame(CVPixelBufferRef frame) {
+    if (!frame) return;
+    CVPixelBufferRetain(frame);
+    CVPixelBufferRef previous;
+    @synchronized(frameLock) {
+        previous = latestVirtualFrame;
+        latestVirtualFrame = frame;
+    }
+    if (previous) CVPixelBufferRelease(previous);
+}
 
-    size_t width = CVPixelBufferGetWidth(source);
-    size_t height = CVPixelBufferGetHeight(source);
+static CVPixelBufferRef FemBabeCopyVirtualFrame(void) {
+    @synchronized(frameLock) {
+        if (latestVirtualFrame) CVPixelBufferRetain(latestVirtualFrame);
+        return latestVirtualFrame;
+    }
+}
+
+static CVPixelBufferRef FemBabeCreate90ImageBuffer(id self, SEL command, CVPixelBufferRef source) {
+    CVPixelBufferRef result = originalCreate90ImageBuffer(self, command, source);
+    if (result && FemBabeVirtualLiveEnabled()) FemBabeCacheVirtualFrame(result);
+    return result;
+}
+
+static CVPixelBufferRef FemBabeCreateSDRBuffer(CVPixelBufferRef source, size_t width, size_t height) {
+    if (!source) return NULL;
     NSDictionary *attributes = @{
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (id)kCVPixelBufferMetalCompatibilityKey: @YES,
@@ -59,7 +84,16 @@ static CVPixelBufferRef FemBabeCreateSDRBuffer(CVPixelBufferRef source) {
     });
 
     CIImage *image = [CIImage imageWithCVPixelBuffer:source];
-    [context render:image
+    CGRect extent = image.extent;
+    CGFloat scale = MAX(width / CGRectGetWidth(extent), height / CGRectGetHeight(extent));
+    CIImage *scaled = [image imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    CGRect scaledExtent = scaled.extent;
+    CGRect crop = CGRectMake(CGRectGetMidX(scaledExtent) - width / 2.0,
+                             CGRectGetMidY(scaledExtent) - height / 2.0,
+                             width, height);
+    CIImage *cropped = [[scaled imageByCroppingToRect:crop]
+        imageByApplyingTransform:CGAffineTransformMakeTranslation(-crop.origin.x, -crop.origin.y)];
+    [context render:cropped
     toCVPixelBuffer:destination
              bounds:CGRectMake(0, 0, width, height)
          colorSpace:colorSpace];
@@ -68,7 +102,7 @@ static CVPixelBufferRef FemBabeCreateSDRBuffer(CVPixelBufferRef source) {
                           kCVImageBufferColorPrimaries_ITU_R_709_2,
                           kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(destination, kCVImageBufferTransferFunctionKey,
-                          kCVImageBufferTransferFunction_ITU_R_709_2,
+                          kCVImageBufferTransferFunction_sRGB,
                           kCVAttachmentMode_ShouldPropagate);
     return destination;
 }
@@ -87,7 +121,12 @@ static int FemBabeEncodePhoto(id self, SEL command, int scheme,
                                    encodingOptionsOut, mainImageHandleInOut);
     }
 
-    CVPixelBufferRef sdrBuffer = FemBabeCreateSDRBuffer(pixelBuffer);
+    CVPixelBufferRef virtualFrame = FemBabeCopyVirtualFrame();
+    CVPixelBufferRef sourceBuffer = virtualFrame ?: pixelBuffer;
+    size_t targetWidth = CVPixelBufferGetWidth(pixelBuffer);
+    size_t targetHeight = CVPixelBufferGetHeight(pixelBuffer);
+    CVPixelBufferRef sdrBuffer = FemBabeCreateSDRBuffer(sourceBuffer, targetWidth, targetHeight);
+    if (virtualFrame) CVPixelBufferRelease(virtualFrame);
     CVPixelBufferRef encodedBuffer = sdrBuffer ?: pixelBuffer;
     CMVideoDimensions encodedDimensions = {
         (int32_t)CVPixelBufferGetWidth(encodedBuffer),
@@ -136,15 +175,20 @@ static BOOL FemBabeInstallStillSDRHooks(void) {
     FemBabeHookMessageFunction hookMessage = (FemBabeHookMessageFunction)dlsym(RTLD_DEFAULT, "MSHookMessageEx");
     if (!hookMessage) return NO;
     Class controllerClass = NSClassFromString(@"BWPhotoEncoderController");
-    if (!controllerClass) return NO;
+    Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
+    if (!controllerClass || !engineClass) return NO;
 
     SEL encodeSelector = NSSelectorFromString(@"_encodePhotoForEncodingScheme:pixelBuffer:imageDimensions:processingFlags:metadata:thumbnailOptions:requestedStillImageCaptureSettings:resolvedStillImageCaptureSettings:cropRect:usePixelsOutsideCrop:usedContainerOptionsOut:usedEncodingOptionsOut:mainImageHandleInOut:");
     SEL auxSelector = NSSelectorFromString(@"_addOrPrewarmAuxImagesIfNeededForEncodingScheme:sampleBuffer:metadata:stillImageSettings:processingFlags:parentImageHandle:");
     SEL gainMapSelector = NSSelectorFromString(@"_addGainMapForEncodingScheme:sampleBuffer:outputDimensions:primaryOutputAspectRatio:parentImageHandle:");
     SEL gainMapMetadataSelector = NSSelectorFromString(@"_addGainMapMetadataForEncodingScheme:sampleBuffer:parentImageHandle:");
     SEL newAuxSelector = NSSelectorFromString(@"inputReceivedNewAuxMedia:auxSbuf:attachedMediaKey:primaryImageMetadata:processingFlags:");
+    SEL create90Selector = NSSelectorFromString(@"create90ImageBuffer:");
 
-    if (!class_getInstanceMethod(controllerClass, encodeSelector)) return NO;
+    if (!class_getInstanceMethod(controllerClass, encodeSelector) ||
+        !class_getInstanceMethod(engineClass, create90Selector)) return NO;
+    hookMessage(engineClass, create90Selector, (IMP)FemBabeCreate90ImageBuffer,
+                (IMP *)&originalCreate90ImageBuffer);
     hookMessage(controllerClass, encodeSelector, (IMP)FemBabeEncodePhoto, (IMP *)&originalEncodePhoto);
     if (class_getInstanceMethod(controllerClass, auxSelector))
         hookMessage(controllerClass, auxSelector, (IMP)FemBabeAuxImages, (IMP *)&originalAuxImages);
@@ -154,7 +198,7 @@ static BOOL FemBabeInstallStillSDRHooks(void) {
         hookMessage(controllerClass, gainMapMetadataSelector, (IMP)FemBabeGainMapMetadata, (IMP *)&originalGainMapMetadata);
     if (class_getInstanceMethod(controllerClass, newAuxSelector))
         hookMessage(controllerClass, newAuxSelector, (IMP)FemBabeNewAuxMedia, (IMP *)&originalNewAuxMedia);
-    installed = originalEncodePhoto != NULL;
+    installed = originalEncodePhoto != NULL && originalCreate90ImageBuffer != NULL;
     return installed;
 }
 
@@ -168,6 +212,7 @@ static void FemBabeInstallStillSDRHooksWhenReady(NSUInteger attempt) {
 
 __attribute__((constructor)) static void initializeStillSDR(void) {
     @autoreleasepool {
+        frameLock = [NSObject new];
         FemBabeInstallStillSDRHooksWhenReady(0);
     }
 }
