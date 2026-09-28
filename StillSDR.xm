@@ -15,6 +15,8 @@ typedef BOOL (*GainMapIMP)(id, SEL, int, CMSampleBufferRef, CMVideoDimensions, d
 typedef BOOL (*GainMapMetadataIMP)(id, SEL, int, CMSampleBufferRef, int64_t);
 typedef void (*NewAuxMediaIMP)(id, SEL, id, CMSampleBufferRef, id, id, uint32_t);
 typedef void (*SetYUVSampleBufferIMP)(id, SEL, CMSampleBufferRef);
+typedef int (*IntegerSettingGetterIMP)(id, SEL);
+typedef BOOL (*BooleanSettingGetterIMP)(id, SEL);
 
 static EncodePhotoIMP originalEncodePhoto;
 static AuxImagesIMP originalAuxImages;
@@ -22,6 +24,11 @@ static GainMapIMP originalGainMap;
 static GainMapMetadataIMP originalGainMapMetadata;
 static NewAuxMediaIMP originalNewAuxMedia;
 static SetYUVSampleBufferIMP originalSetYUVSampleBuffer;
+static IntegerSettingGetterIMP originalHDRMode;
+static IntegerSettingGetterIMP originalFusionMode;
+static BooleanSettingGetterIMP originalDeferredProcessingEnabled;
+static BooleanSettingGetterIMP originalNoiseReductionEnabled;
+static BooleanSettingGetterIMP originalRedEyeReductionEnabled;
 static CVPixelBufferRef latestVirtualFrame;
 static NSObject *frameLock;
 
@@ -33,6 +40,26 @@ static BOOL FemBabeVirtualLiveEnabled(void) {
     id engine = ((id (*)(id, SEL))objc_msgSend)(engineClass, singletonSelector);
     if (![engine respondsToSelector:liveSelector]) return NO;
     return ((BOOL (*)(id, SEL))objc_msgSend)(engine, liveSelector);
+}
+
+static int FemBabeHDRMode(id self, SEL command) {
+    return FemBabeVirtualLiveEnabled() ? 0 : originalHDRMode(self, command);
+}
+
+static int FemBabeFusionMode(id self, SEL command) {
+    return FemBabeVirtualLiveEnabled() ? 0 : originalFusionMode(self, command);
+}
+
+static BOOL FemBabeDeferredProcessingEnabled(id self, SEL command) {
+    return FemBabeVirtualLiveEnabled() ? NO : originalDeferredProcessingEnabled(self, command);
+}
+
+static BOOL FemBabeNoiseReductionEnabled(id self, SEL command) {
+    return FemBabeVirtualLiveEnabled() ? NO : originalNoiseReductionEnabled(self, command);
+}
+
+static BOOL FemBabeRedEyeReductionEnabled(id self, SEL command) {
+    return FemBabeVirtualLiveEnabled() ? NO : originalRedEyeReductionEnabled(self, command);
 }
 
 static void FemBabeCacheVirtualFrame(CVPixelBufferRef frame) {
@@ -205,7 +232,8 @@ static BOOL FemBabeInstallStillSDRHooks(void) {
     if (!hookMessage) return NO;
     Class controllerClass = NSClassFromString(@"BWPhotoEncoderController");
     Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
-    if (!controllerClass || !engineClass) return NO;
+    Class settingsClass = NSClassFromString(@"FigCaptureStillImageSettings");
+    if (!controllerClass || !engineClass || !settingsClass) return NO;
 
     SEL encodeSelector = NSSelectorFromString(@"_encodePhotoForEncodingScheme:pixelBuffer:imageDimensions:processingFlags:metadata:thumbnailOptions:requestedStillImageCaptureSettings:resolvedStillImageCaptureSettings:cropRect:usePixelsOutsideCrop:usedContainerOptionsOut:usedEncodingOptionsOut:mainImageHandleInOut:");
     SEL auxSelector = NSSelectorFromString(@"_addOrPrewarmAuxImagesIfNeededForEncodingScheme:sampleBuffer:metadata:stillImageSettings:processingFlags:parentImageHandle:");
@@ -213,11 +241,29 @@ static BOOL FemBabeInstallStillSDRHooks(void) {
     SEL gainMapMetadataSelector = NSSelectorFromString(@"_addGainMapMetadataForEncodingScheme:sampleBuffer:parentImageHandle:");
     SEL newAuxSelector = NSSelectorFromString(@"inputReceivedNewAuxMedia:auxSbuf:attachedMediaKey:primaryImageMetadata:processingFlags:");
     SEL setYUVSelector = NSSelectorFromString(@"setYUVSampleBuffer:");
+    SEL hdrModeSelector = NSSelectorFromString(@"HDRMode");
+    SEL fusionModeSelector = NSSelectorFromString(@"bravoImageFusionMode");
+    SEL deferredSelector = NSSelectorFromString(@"autoDeferredProcessingEnabled");
+    SEL noiseSelector = NSSelectorFromString(@"noiseReductionEnabled");
+    SEL redEyeSelector = NSSelectorFromString(@"autoRedEyeReductionEnabled");
 
     if (!class_getInstanceMethod(controllerClass, encodeSelector) ||
         !class_getInstanceMethod(engineClass, setYUVSelector)) return NO;
     hookMessage(engineClass, setYUVSelector, (IMP)FemBabeSetYUVSampleBuffer,
                 (IMP *)&originalSetYUVSampleBuffer);
+    if (class_getInstanceMethod(settingsClass, hdrModeSelector))
+        hookMessage(settingsClass, hdrModeSelector, (IMP)FemBabeHDRMode, (IMP *)&originalHDRMode);
+    if (class_getInstanceMethod(settingsClass, fusionModeSelector))
+        hookMessage(settingsClass, fusionModeSelector, (IMP)FemBabeFusionMode, (IMP *)&originalFusionMode);
+    if (class_getInstanceMethod(settingsClass, deferredSelector))
+        hookMessage(settingsClass, deferredSelector, (IMP)FemBabeDeferredProcessingEnabled,
+                    (IMP *)&originalDeferredProcessingEnabled);
+    if (class_getInstanceMethod(settingsClass, noiseSelector))
+        hookMessage(settingsClass, noiseSelector, (IMP)FemBabeNoiseReductionEnabled,
+                    (IMP *)&originalNoiseReductionEnabled);
+    if (class_getInstanceMethod(settingsClass, redEyeSelector))
+        hookMessage(settingsClass, redEyeSelector, (IMP)FemBabeRedEyeReductionEnabled,
+                    (IMP *)&originalRedEyeReductionEnabled);
     hookMessage(controllerClass, encodeSelector, (IMP)FemBabeEncodePhoto, (IMP *)&originalEncodePhoto);
     if (class_getInstanceMethod(controllerClass, auxSelector))
         hookMessage(controllerClass, auxSelector, (IMP)FemBabeAuxImages, (IMP *)&originalAuxImages);
