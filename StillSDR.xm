@@ -108,6 +108,33 @@ static CVPixelBufferRef FemBabeCreateSDRBuffer(CVPixelBufferRef source, size_t w
     return destination;
 }
 
+static void FemBabeDisablePhotoProcessing(id settings) {
+    if (!settings) return;
+    SEL intSelectors[] = {
+        NSSelectorFromString(@"setHDRMode:"),
+        NSSelectorFromString(@"setBravoImageFusionMode:"),
+    };
+    for (NSUInteger index = 0; index < sizeof(intSelectors) / sizeof(intSelectors[0]); index++) {
+        SEL selector = intSelectors[index];
+        if ([settings respondsToSelector:selector]) {
+            ((void (*)(id, SEL, int))objc_msgSend)(settings, selector, 0);
+        }
+    }
+
+    SEL boolSelectors[] = {
+        NSSelectorFromString(@"setAutoDeferredProcessingEnabled:"),
+        NSSelectorFromString(@"setAutoRedEyeReductionEnabled:"),
+        NSSelectorFromString(@"setNoiseReductionEnabled:"),
+        NSSelectorFromString(@"setBurstQualityCaptureEnabled:"),
+    };
+    for (NSUInteger index = 0; index < sizeof(boolSelectors) / sizeof(boolSelectors[0]); index++) {
+        SEL selector = boolSelectors[index];
+        if ([settings respondsToSelector:selector]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(settings, selector, NO);
+        }
+    }
+}
+
 static int FemBabeEncodePhoto(id self, SEL command, int scheme,
                               CVPixelBufferRef pixelBuffer, CMVideoDimensions dimensions,
                               uint32_t processingFlags, id metadata, id thumbnailOptions,
@@ -129,6 +156,7 @@ static int FemBabeEncodePhoto(id self, SEL command, int scheme,
     CVPixelBufferRef sdrBuffer = FemBabeCreateSDRBuffer(sourceBuffer, targetWidth, targetHeight);
     if (virtualFrame) CVPixelBufferRelease(virtualFrame);
     CVPixelBufferRef encodedBuffer = sdrBuffer ?: pixelBuffer;
+    FemBabeDisablePhotoProcessing(requestedSettings);
     CMVideoDimensions encodedDimensions = {
         (int32_t)CVPixelBufferGetWidth(encodedBuffer),
         (int32_t)CVPixelBufferGetHeight(encodedBuffer),
