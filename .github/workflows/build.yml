@@ -46,4 +46,5 @@ jobs:
             .theos/obj/debug/fembabe_still_sdr.dylib
             .theos/obj/debug/fembabe_deferred_off.dylib
             .theos/obj/debug/fembabe_metadata_clean.dylib
+            .theos/obj/debug/fembabe_yuv_still.dylib
           if-no-files-found: error
