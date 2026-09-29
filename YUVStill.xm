@@ -16,7 +16,7 @@ static EncodePhotoIMP originalEncodePhoto;
 static CVPixelBufferRef latestLiveFrame;
 static NSObject *frameLock;
 static NSObject *transferLock;
-static VTPixelTransferSessionRef transferSession;
+static CFTypeRef transferSession;
 
 static BOOL FemBabeVirtualLiveEnabled(void) {
     Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
@@ -54,6 +54,7 @@ static void FemBabeSetYUVSampleBuffer(id self, SEL command, CMSampleBufferRef sa
 
 static CVPixelBufferRef FemBabeCreateStillBuffer(CVPixelBufferRef source, size_t width, size_t height) {
     if (!source) return NULL;
+    if (@available(iOS 16.0, *)) {
     OSType format = CVPixelBufferGetPixelFormatType(source);
     NSDictionary *attributes = @{
         (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -67,21 +68,23 @@ static CVPixelBufferRef FemBabeCreateStillBuffer(CVPixelBufferRef source, size_t
 
     OSStatus status;
     @synchronized(transferLock) {
+        VTPixelTransferSessionRef session = (VTPixelTransferSessionRef)transferSession;
         if (!transferSession) {
-            status = VTPixelTransferSessionCreate(kCFAllocatorDefault, &transferSession);
+            status = VTPixelTransferSessionCreate(kCFAllocatorDefault, &session);
             if (status == noErr) {
-                VTSessionSetProperty(transferSession, kVTPixelTransferPropertyKey_ScalingMode,
+                transferSession = session;
+                VTSessionSetProperty(session, kVTPixelTransferPropertyKey_ScalingMode,
                                      kVTScalingMode_CropSourceToCleanAperture);
-                VTSessionSetProperty(transferSession, kVTPixelTransferPropertyKey_DestinationColorPrimaries,
+                VTSessionSetProperty(session, kVTPixelTransferPropertyKey_DestinationColorPrimaries,
                                      kCVImageBufferColorPrimaries_ITU_R_709_2);
-                VTSessionSetProperty(transferSession, kVTPixelTransferPropertyKey_DestinationTransferFunction,
+                VTSessionSetProperty(session, kVTPixelTransferPropertyKey_DestinationTransferFunction,
                                      kCVImageBufferTransferFunction_ITU_R_709_2);
-                VTSessionSetProperty(transferSession, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
+                VTSessionSetProperty(session, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
                                      kCVImageBufferYCbCrMatrix_ITU_R_709_2);
             }
         }
-        status = transferSession
-            ? VTPixelTransferSessionTransferImage(transferSession, source, destination)
+        status = session
+            ? VTPixelTransferSessionTransferImage(session, source, destination)
             : -1;
     }
     if (status != noErr) {
@@ -99,6 +102,8 @@ static CVPixelBufferRef FemBabeCreateStillBuffer(CVPixelBufferRef source, size_t
                           kCVImageBufferYCbCrMatrix_ITU_R_709_2,
                           kCVAttachmentMode_ShouldPropagate);
     return destination;
+    }
+    return NULL;
 }
 
 static int FemBabeEncodePhoto(id self, SEL command, int scheme,
