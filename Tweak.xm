@@ -9,6 +9,8 @@ static IMP originalLabelSetText;
 static IMP originalStartHeartbeat;
 static IMP originalSwitchLiveChanged;
 static IMP originalLogout;
+static IMP originalBuildLoginScreen;
+static IMP originalTextFieldDidEndEditing;
 static NSTimer *femBabeExpiryTimer;
 
 static UIColor *FemBabePurple(void) {
@@ -166,6 +168,72 @@ static void brandedLogout(id controller, SEL command, id sender) {
     FemBabePublishLiveState(NO);
 }
 
+static void FemBabeCollectLoginFields(UIView *view, NSMutableArray<UITextField *> *fields) {
+    if ([view isKindOfClass:UITextField.class]) [fields addObject:(UITextField *)view];
+    for (UIView *child in view.subviews) FemBabeCollectLoginFields(child, fields);
+}
+
+static void FemBabeFillMatchingPassword(UIViewController *controller) {
+    SEL usernameSelector = NSSelectorFromString(@"username");
+    if (![controller respondsToSelector:usernameSelector] || !controller.isViewLoaded) return;
+    NSString *username = ((id (*)(id, SEL))objc_msgSend)(controller, usernameSelector);
+    if (![username isKindOfClass:NSString.class] || !username.length) return;
+
+    NSMutableArray<UITextField *> *fields = [NSMutableArray new];
+    FemBabeCollectLoginFields(controller.view, fields);
+    UITextField *passwordField = nil;
+    BOOL matchingUsernameField = NO;
+    NSUInteger secureFieldCount = 0;
+    for (UITextField *field in fields) {
+        if (field.secureTextEntry) {
+            secureFieldCount++;
+            passwordField = field;
+        } else if ([field.text isEqualToString:username]) {
+            matchingUsernameField = YES;
+        }
+    }
+    if (!matchingUsernameField || secureFieldCount != 1 || passwordField.text.length) return;
+    SEL passwordSelector = NSSelectorFromString(@"setPassword:");
+    if (![controller respondsToSelector:passwordSelector]) return;
+    passwordField.text = username;
+    ((void (*)(id, SEL, id))objc_msgSend)(controller, passwordSelector, username);
+}
+
+static void brandedBuildLoginScreen(UIViewController *controller, SEL command,
+                                    double y, double contentX, double contentW, BOOL zh) {
+    ((void (*)(id, SEL, double, double, double, BOOL))originalBuildLoginScreen)(
+        controller, command, y, contentX, contentW, zh);
+    FemBabeFillMatchingPassword(controller);
+}
+
+static void brandedTextFieldDidEndEditing(UIViewController *controller, SEL command, UITextField *field) {
+    ((void (*)(id, SEL, id))originalTextFieldDidEndEditing)(controller, command, field);
+    if (!field.secureTextEntry) FemBabeFillMatchingPassword(controller);
+}
+
+static BOOL installLoginAutofillHooks(void) {
+    static BOOL buildInstalled;
+    static BOOL editingInstalled;
+    Class controllerClass = NSClassFromString(@"iMswGsfawYfewewUfdsmn");
+    if (!controllerClass) return NO;
+    if (!buildInstalled) {
+        Method method = class_getInstanceMethod(controllerClass,
+            NSSelectorFromString(@"buildLoginScreenFromY:contentX:contentW:zh:"));
+        if (method) {
+            originalBuildLoginScreen = method_setImplementation(method, (IMP)brandedBuildLoginScreen);
+            buildInstalled = originalBuildLoginScreen != NULL;
+        }
+    }
+    if (!editingInstalled) {
+        Method method = class_getInstanceMethod(controllerClass, @selector(textFieldDidEndEditing:));
+        if (method) {
+            originalTextFieldDidEndEditing = method_setImplementation(method, (IMP)brandedTextFieldDidEndEditing);
+            editingInstalled = originalTextFieldDidEndEditing != NULL;
+        }
+    }
+    return buildInstalled && editingInstalled;
+}
+
 static BOOL installExpiryHook(void) {
     static BOOL heartbeatInstalled;
     static BOOL switchInstalled;
@@ -200,7 +268,9 @@ static BOOL installExpiryHook(void) {
 }
 
 static void installExpiryHookWhenReady(NSUInteger attempt) {
-    if (installExpiryHook() || attempt >= 40) return;
+    BOOL expiryInstalled = installExpiryHook();
+    BOOL autofillInstalled = installLoginAutofillHooks();
+    if ((expiryInstalled && autofillInstalled) || attempt >= 40) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         installExpiryHookWhenReady(attempt + 1);
     });
