@@ -176,26 +176,31 @@ static void FemBabeCollectLoginFields(UIView *view, NSMutableArray<UITextField *
 static void FemBabeFillMatchingPassword(UIViewController *controller) {
     SEL usernameSelector = NSSelectorFromString(@"username");
     if (![controller respondsToSelector:usernameSelector] || !controller.isViewLoaded) return;
-    NSString *username = ((id (*)(id, SEL))objc_msgSend)(controller, usernameSelector);
-    if (![username isKindOfClass:NSString.class] || !username.length) return;
-
     NSMutableArray<UITextField *> *fields = [NSMutableArray new];
     FemBabeCollectLoginFields(controller.view, fields);
+    UITextField *usernameField = nil;
     UITextField *passwordField = nil;
-    BOOL matchingUsernameField = NO;
+    NSUInteger usernameFieldCount = 0;
     NSUInteger secureFieldCount = 0;
     for (UITextField *field in fields) {
         if (field.secureTextEntry) {
             secureFieldCount++;
             passwordField = field;
-        } else if ([field.text isEqualToString:username]) {
-            matchingUsernameField = YES;
+        } else {
+            usernameFieldCount++;
+            usernameField = field;
         }
     }
-    if (!matchingUsernameField || secureFieldCount != 1 || passwordField.text.length) return;
+    if (usernameFieldCount != 1 || secureFieldCount != 1 || passwordField.text.length) return;
+    NSString *username = usernameField.text;
+    if (!username.length) return;
     SEL passwordSelector = NSSelectorFromString(@"setPassword:");
     if (![controller respondsToSelector:passwordSelector]) return;
     passwordField.text = username;
+    SEL setUsernameSelector = NSSelectorFromString(@"setUsername:");
+    if ([controller respondsToSelector:setUsernameSelector]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(controller, setUsernameSelector, username);
+    }
     ((void (*)(id, SEL, id))objc_msgSend)(controller, passwordSelector, username);
 }
 
