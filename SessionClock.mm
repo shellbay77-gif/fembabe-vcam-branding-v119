@@ -224,7 +224,13 @@ NSString *FemBabeSessionGuardRemainingText(NSString *expiration, BOOL chinese) {
     if (!NSThread.isMainThread || !guardUsername.length || ![expiration isEqualToString:guardExpiration]) return nil;
     if (licenseDeadline <= 0) return chinese ? @"正在验证会话…" : @"Validating session…";
     long long seconds = (long long)ceil(MAX(0, licenseDeadline - FemBabeMonotonicTime()));
-    if (seconds >= 86400) return [NSString stringWithFormat:chinese ? @"%lld天 %lld小时" : @"%lldd %lldh", seconds / 86400, (seconds % 86400) / 3600];
-    if (seconds >= 3600) return [NSString stringWithFormat:chinese ? @"%lld小时 %lld分钟" : @"%lldh %lldm", seconds / 3600, (seconds % 3600) / 60];
-    return [NSString stringWithFormat:chinese ? @"%lld分钟 %lld秒" : @"%lldm %llds", seconds / 60, seconds % 60];
+    NSString *duration;
+    if (seconds >= 86400) {
+        duration = [NSString stringWithFormat:chinese ? @"%lld天 %lld小时" : @"%lldd %lldh", seconds / 86400, (seconds % 86400) / 3600];
+    } else if (seconds >= 3600) {
+        duration = [NSString stringWithFormat:chinese ? @"%lld小时 %lld分钟" : @"%lldh %lldm", seconds / 3600, (seconds % 3600) / 60];
+    } else {
+        duration = [NSString stringWithFormat:chinese ? @"%lld分钟 %lld秒" : @"%lldm %llds", seconds / 60, seconds % 60];
+    }
+    return [NSString stringWithFormat:chinese ? @"到期倒计时：%@" : @"Expires in: %@", duration];
 }
