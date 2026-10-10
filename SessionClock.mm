@@ -234,5 +234,5 @@ NSString *FemBabeSessionGuardRemainingText(NSString *expiration, BOOL chinese) {
     } else {
         duration = chinese ? @"<1分钟" : @"<1m";
     }
-    return [NSString stringWithFormat:chinese ? @"到期倒计时：%@" : @"Expires in: %@", duration];
+    return [NSString stringWithFormat:chinese ? @"%@ 剩余" : @"%@ left", duration];
 }
