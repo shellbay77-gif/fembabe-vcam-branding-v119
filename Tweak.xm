@@ -3,6 +3,7 @@
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import "SessionClock.h"
 
 static IMP originalButtonSetTitle;
 static IMP originalLabelSetText;
@@ -11,7 +12,7 @@ static IMP originalSwitchLiveChanged;
 static IMP originalLogout;
 static IMP originalBuildLoginScreen;
 static IMP originalTextFieldDidEndEditing;
-static NSTimer *femBabeExpiryTimer;
+static IMP originalFormatSessionRemaining;
 
 static UIColor *FemBabePurple(void) {
     return [UIColor colorWithRed:0.59 green:0.22 blue:0.91 alpha:1.0];
@@ -57,14 +58,15 @@ static void brandedSetText(UILabel *label, SEL command, NSString *text) {
     ((void (*)(id, SEL, NSString *))originalLabelSetText)(label, command, FemBabeTitle(text));
 }
 
-typedef NSString *(*FemBabeSessionExpirationFunction)(void);
-
 static void FemBabePublishLiveState(BOOL enabled) {
     Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
     SEL singletonSelector = NSSelectorFromString(@"sharedInstance");
     SEL publishSelector = NSSelectorFromString(@"setLiveOverlayEnabled:");
     if (engineClass && [engineClass respondsToSelector:singletonSelector]) {
         id engine = ((id (*)(id, SEL))objc_msgSend)(engineClass, singletonSelector);
+        if (!enabled && [engine respondsToSelector:@selector(setLive:)]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, @selector(setLive:), NO);
+        }
         if ([engine respondsToSelector:publishSelector]) {
             ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, publishSelector, enabled);
             return;
@@ -73,86 +75,14 @@ static void FemBabePublishLiveState(BOOL enabled) {
     notify_post(enabled ? "com.x.obsvcamera.live.on" : "com.x.obsvcamera.live.off");
 }
 
-static NSString *FemBabeSessionExpiration(void) {
-    static FemBabeSessionExpirationFunction function;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        function = (FemBabeSessionExpirationFunction)dlsym(RTLD_DEFAULT, "vcam_auth_session_exp");
-    });
-    return function ? function() : nil;
-}
-
-static void FemBabeExpireSession(UIViewController *controller, NSString *expectedExpiration) {
-    NSString *currentExpiration = FemBabeSessionExpiration();
-    if (!currentExpiration || ![currentExpiration isEqualToString:expectedExpiration]) return;
-    if (controller && [controller respondsToSelector:@selector(logout:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(controller, @selector(logout:), nil);
-        FemBabePublishLiveState(NO);
-        return;
-    }
-
-    void (*logoutFunction)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "vcam_auth_logout");
-    if (logoutFunction) logoutFunction();
-    Class engineClass = NSClassFromString(@"ifdsflwoWdasdYfsdfJd");
-    SEL singletonSelector = NSSelectorFromString(@"shareInstance");
-    if (engineClass && [engineClass respondsToSelector:singletonSelector]) {
-        id engine = ((id (*)(id, SEL))objc_msgSend)(engineClass, singletonSelector);
-        if ([engine respondsToSelector:@selector(setLive:)]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, @selector(setLive:), NO);
-        }
-        if ([engine respondsToSelector:@selector(setFloatWindow:)]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(engine, @selector(setFloatWindow:), NO);
-        }
-    }
-    FemBabePublishLiveState(NO);
-}
-
-static NSDate *FemBabeParseExpiration(UIViewController *controller, NSString *text) {
-    if (controller && [controller respondsToSelector:@selector(parseSessionExp:)]) {
-        NSDate *date = ((id (*)(id, SEL, id))objc_msgSend)(controller, @selector(parseSessionExp:), text);
-        if ([date isKindOfClass:NSDate.class]) return date;
-    }
-    NSISO8601DateFormatter *formatter = [NSISO8601DateFormatter new];
-    formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
-    NSDate *date = [formatter dateFromString:text];
-    if (date) return date;
-    formatter.formatOptions = NSISO8601DateFormatWithInternetDateTime;
-    return [formatter dateFromString:text];
-}
-
-static void FemBabeScheduleExpiry(UIViewController *controller, NSUInteger attempt) {
-    NSString *expirationText = [FemBabeSessionExpiration() copy];
-    if (!expirationText.length) {
-        if (attempt < 40) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            FemBabeScheduleExpiry(controller, attempt + 1);
-        });
-        return;
-    }
-    NSDate *expiration = FemBabeParseExpiration(controller, expirationText);
-    if (!expiration) return;
-
-    [femBabeExpiryTimer invalidate];
-    femBabeExpiryTimer = nil;
-
-    NSTimeInterval delay = expiration.timeIntervalSinceNow;
-    __weak UIViewController *weakController = controller;
-    void (^expire)(void) = ^{
-        FemBabeExpireSession(weakController, expirationText);
-    };
-    if (delay <= 0) {
-        dispatch_async(dispatch_get_main_queue(), expire);
-        return;
-    }
-
-    femBabeExpiryTimer = [[NSTimer alloc] initWithFireDate:expiration interval:0 repeats:NO block:^(__unused NSTimer *firedTimer) {
-        expire();
-    }];
-    [[NSRunLoop mainRunLoop] addTimer:femBabeExpiryTimer forMode:NSRunLoopCommonModes];
-}
-
 static void brandedStartHeartbeat(UIViewController *controller, SEL command) {
     ((void (*)(id, SEL))originalStartHeartbeat)(controller, command);
-    FemBabeScheduleExpiry(controller, 0);
+    FemBabeStartSessionGuard(controller);
+}
+
+static NSString *brandedFormatSessionRemaining(id cls, SEL command, NSString *expiration, BOOL chinese) {
+    NSString *trusted = FemBabeSessionGuardRemainingText(expiration, chinese);
+    return trusted ?: ((id (*)(id, SEL, id, BOOL))originalFormatSessionRemaining)(cls, command, expiration, chinese);
 }
 
 static void brandedSwitchLiveChanged(id controller, SEL command, id sender) {
@@ -160,6 +90,11 @@ static void brandedSwitchLiveChanged(id controller, SEL command, id sender) {
         ? ((BOOL (*)(id, SEL))objc_msgSend)(sender, @selector(isOn))
         : YES;
     ((void (*)(id, SEL, id))originalSwitchLiveChanged)(controller, command, sender);
+    if (enabled && !FemBabeSessionGuardAllowsLive()) {
+        [sender setOn:NO animated:YES];
+        FemBabePublishLiveState(NO);
+        return;
+    }
     FemBabePublishLiveState(enabled);
 }
 
@@ -243,7 +178,8 @@ static BOOL installExpiryHook(void) {
     static BOOL heartbeatInstalled;
     static BOOL switchInstalled;
     static BOOL logoutInstalled;
-    if (heartbeatInstalled && switchInstalled && logoutInstalled) return YES;
+    static BOOL countdownInstalled;
+    if (heartbeatInstalled && switchInstalled && logoutInstalled && countdownInstalled) return YES;
     Class controllerClass = NSClassFromString(@"iMswGsfawYfewewUfdsmn");
     if (!controllerClass) return NO;
 
@@ -252,7 +188,7 @@ static BOOL installExpiryHook(void) {
         if (method) {
             originalStartHeartbeat = method_setImplementation(method, (IMP)brandedStartHeartbeat);
             heartbeatInstalled = originalStartHeartbeat != NULL;
-            if (heartbeatInstalled) FemBabeScheduleExpiry(nil, 0);
+            if (heartbeatInstalled) FemBabeStartSessionGuard(nil);
         }
     }
     if (!switchInstalled) {
@@ -269,7 +205,14 @@ static BOOL installExpiryHook(void) {
             logoutInstalled = originalLogout != NULL;
         }
     }
-    return heartbeatInstalled && switchInstalled && logoutInstalled;
+    if (!countdownInstalled) {
+        Method method = class_getClassMethod(controllerClass, NSSelectorFromString(@"formatSessionRemaining:zh:"));
+        if (method) {
+            originalFormatSessionRemaining = method_setImplementation(method, (IMP)brandedFormatSessionRemaining);
+            countdownInstalled = originalFormatSessionRemaining != NULL;
+        }
+    }
+    return heartbeatInstalled && switchInstalled && logoutInstalled && countdownInstalled;
 }
 
 static void installExpiryHookWhenReady(NSUInteger attempt) {
