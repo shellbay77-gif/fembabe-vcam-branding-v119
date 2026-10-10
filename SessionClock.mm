@@ -11,6 +11,10 @@ static NSURLSession *validationSession;
 static NSString *guardUsername;
 static NSString *guardExpiration;
 static __weak UIViewController *guardController;
+static __weak UILabel *remainingLabel;
+static NSString *remainingPrefix;
+static NSString *remainingSuffix;
+static BOOL remainingChinese;
 static double licenseDeadline;
 static double validationDeadline;
 static double pendingDeadline;
@@ -69,6 +73,40 @@ static void FemBabeResetGuard(void) {
     guardExpiration = nil;
     licenseDeadline = validationDeadline = pendingDeadline = nextValidation = 0;
     requestPending = NO;
+    remainingLabel = nil;
+    remainingPrefix = remainingSuffix = nil;
+}
+
+static void FemBabeFindRemainingLabel(UIView *view) {
+    if (remainingLabel) return;
+    if ([view isKindOfClass:UILabel.class]) {
+        UILabel *label = (UILabel *)view;
+        NSString *text = label.text;
+        for (NSString *pending in @[@"Validating session…", @"正在验证会话…"]) {
+            NSRange range = [text rangeOfString:pending];
+            if (text && range.location != NSNotFound) {
+                remainingLabel = label;
+                remainingPrefix = [text substringToIndex:range.location];
+                remainingSuffix = [text substringFromIndex:NSMaxRange(range)];
+                remainingChinese = [pending isEqualToString:@"正在验证会话…"];
+                return;
+            }
+        }
+    }
+    for (UIView *child in view.subviews) FemBabeFindRemainingLabel(child);
+}
+
+static void FemBabeRefreshRemainingLabel(void) {
+    UIViewController *controller = guardController;
+    if (!controller.isViewLoaded || !controller.view.window) return;
+    if (!remainingLabel.window) {
+        remainingLabel = nil;
+        FemBabeFindRemainingLabel(controller.view);
+    }
+    if (!remainingLabel) return;
+    NSString *text = FemBabeSessionGuardRemainingText(guardExpiration, remainingChinese);
+    if (text) remainingLabel.text = [NSString stringWithFormat:@"%@%@%@",
+                                    remainingPrefix ?: @"", text, remainingSuffix ?: @""];
 }
 
 static void FemBabeEndGuardSession(void) {
@@ -132,6 +170,7 @@ static void FemBabeValidateSession(void) {
             FemBabePublishValidationLease(validationDeadline - FemBabeMonotonicTime());
             nextValidation = FemBabeMonotonicTime() + 20;
             pendingDeadline = 0;
+            FemBabeRefreshRemainingLabel();
         });
     }] resume];
 }
@@ -158,6 +197,7 @@ static void FemBabePollSession(void) {
         return;
     }
     if (!requestPending && now >= nextValidation) FemBabeValidateSession();
+    FemBabeRefreshRemainingLabel();
 }
 
 void FemBabeStartSessionGuard(UIViewController *controller) {
