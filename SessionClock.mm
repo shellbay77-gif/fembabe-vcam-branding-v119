@@ -229,8 +229,10 @@ NSString *FemBabeSessionGuardRemainingText(NSString *expiration, BOOL chinese) {
         duration = [NSString stringWithFormat:chinese ? @"%lld天 %lld小时" : @"%lldd %lldh", seconds / 86400, (seconds % 86400) / 3600];
     } else if (seconds >= 3600) {
         duration = [NSString stringWithFormat:chinese ? @"%lld小时 %lld分钟" : @"%lldh %lldm", seconds / 3600, (seconds % 3600) / 60];
+    } else if (seconds >= 60) {
+        duration = [NSString stringWithFormat:chinese ? @"%lld分钟" : @"%lldm", seconds / 60];
     } else {
-        duration = [NSString stringWithFormat:chinese ? @"%lld分钟 %lld秒" : @"%lldm %llds", seconds / 60, seconds % 60];
+        duration = chinese ? @"<1分钟" : @"<1m";
     }
     return [NSString stringWithFormat:chinese ? @"到期倒计时：%@" : @"Expires in: %@", duration];
 }
