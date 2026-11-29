@@ -3,6 +3,25 @@
 #import <objc/message.h>
 static IMP original,originalLogin;
 static char busyKey, inputKey;
+// Accept the two common paste shapes. Never guess substitutions like 0 -> O.
+static NSString *canonicalKey(NSString *raw){
+ if(!raw || raw.length>128)return nil;
+ NSMutableString *s=[NSMutableString string];
+ NSCharacterSet *space=NSCharacterSet.whitespaceAndNewlineCharacterSet;
+ for(NSUInteger i=0;i<raw.length;i++){
+  unichar c=[raw characterAtIndex:i];
+  if([space characterIsMember:c]||c==0x200b||c==0xfeff)continue;
+  if(c>=0x2010&&c<=0x2015)c='-';
+  if(c==0x2212||c==0xff0d||c==0x2011)c='-';
+  if(c>='a'&&c<='z')c-='a'-'A';
+  if(!(c=='-'||(c>='A'&&c<='Z')||(c>='2'&&c<='9')))return nil;
+  [s appendFormat:@"%C",c];
+ }
+ NSArray *groups=[s componentsSeparatedByString:@"-"];
+ if(groups.count==4){for(NSString*g in groups)if(g.length!=4)return nil;return s;}
+ if(groups.count!=1||s.length!=16)return nil;
+ return [NSString stringWithFormat:@"%@-%@-%@-%@",[s substringToIndex:4],[s substringWithRange:NSMakeRange(4,4)],[s substringWithRange:NSMakeRange(8,4)],[s substringFromIndex:12]];
+}
 static UITextField *visibleInput(UIView *v){
  if(!v||v.hidden||v.alpha<0.01)return nil;
  if([v isKindOfClass:UITextField.class]&&[v.accessibilityLabel isEqualToString:@"Activation key"])return (UITextField*)v;
@@ -27,6 +46,7 @@ static void build(id self,SEL cmd){
  email.placeholder=@"Paste activation key";email.accessibilityLabel=@"Activation key";
  objc_setAssociatedObject(self,&inputKey,email,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  email.keyboardType=UIKeyboardTypeASCIICapable;email.autocorrectionType=UITextAutocorrectionTypeNo;
+ email.smartDashesType=UITextSmartDashesTypeNo;email.spellCheckingType=UITextSpellCheckingTypeNo;
  email.autocapitalizationType=UITextAutocapitalizationTypeAllCharacters;
  pass.hidden=YES;
  for(const char **p=(const char*[]){"saveCredsCheckbox","loginForgotButton","loginToggleButton","loginEmailNotice",NULL};*p;p++){UIView*v=get(self,*p);if([v isKindOfClass:UIView.class])v.hidden=YES;}
@@ -41,9 +61,9 @@ static void login(id self,SEL cmd){
  UITextField *field=visibleInput(get(self,"window"));
  if(!field){UITextField *saved=objc_getAssociatedObject(self,&inputKey);if(saved.window&&!saved.hidden)field=saved;}
  if(!field){notice(self,@"Could not read the activation field. Close and reopen the overlay.");return;}
- NSString *key=[[field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
- if(!key.length){notice(self,@"Enter an activation key first.");return;}
- if(key.length>128){notice(self,@"Activation key is too long.");return;}
+ NSString *key=canonicalKey(field.text);
+ if(!key){notice(self,@"Check the key: enter four groups of four letters or digits, for example TEST-TEST-TEST-TEST.");return;}
+ field.text=key;
  [field resignFirstResponder];objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  NSMutableURLRequest*r=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://v.fembabe.org/v1/auth/activate-key"]];
  r.HTTPMethod=@"POST";r.timeoutInterval=12;[r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
@@ -53,7 +73,11 @@ static void login(id self,SEL cmd){
  [[session dataTaskWithRequest:r completionHandler:^(NSData*data,NSURLResponse*response,NSError*error){
   NSInteger status=[response isKindOfClass:NSHTTPURLResponse.class]?[(NSHTTPURLResponse*)response statusCode]:0;
   dispatch_async(dispatch_get_main_queue(),^{objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-   notice(self,status==401?@"Invalid activation key.":@"Key submission test completed. Server activation integration is not ready yet; no camera session was granted.");});
+    NSString *code=nil;if(data.length&&data.length<=8192){id obj=[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];if([obj isKindOfClass:NSDictionary.class])code=obj[@"error"];}
+    NSString *message=@"Could not confirm activation. Try again later.";
+    if(!error&&status==401&&[code isEqual:@"invalid_activation_key"])message=@"Invalid or inactive activation key.";
+    if(!error&&status==503&&[code isEqual:@"signed_session_adapter_not_ready"])message=@"Key recognized. Signed activation is not available yet. Your timer has not been started by this check.";
+    notice(self,message);});
   [session finishTasksAndInvalidate];
  }] resume];
 }
