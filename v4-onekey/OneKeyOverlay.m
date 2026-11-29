@@ -12,6 +12,8 @@ static BOOL wireFormat(NSString *value){
  }return YES;
 }
 static NSString *canonicalKey(NSString *raw){
+ if(raw.length>128)return nil;
+ if(raw.length && [raw characterAtIndex:raw.length-1]==0)raw=[raw substringToIndex:raw.length-1];
  if(wireFormat(raw))return [raw copy]; // Already matches the server: preserve exactly.
  if(!raw.length || raw.length>128)return nil;
  NSString *s=[[raw componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
