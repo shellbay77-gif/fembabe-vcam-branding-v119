@@ -7,6 +7,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: brew install ldid
+      - name: Test activation-key JSON on Foundation
+        run: |
+          { echo '#import <Foundation/Foundation.h>'; sed -n '/^static BOOL wireFormat/,/^static UITextField \*visibleInput/{ /^static UITextField \*visibleInput/!p; }' v4-onekey/OneKeyOverlay.m; cat <<'EOF'
+          int main(void) { @autoreleasepool {
+            NSString *expected=@"ABCD-2345-WXYZ-6789";
+            for (NSString *input in @[expected,@"abcd2345wxyz6789",@" ABCD‑2345‑WXYZ‑6789\n"]) {
+              NSString *k=canonicalKey(input); if(!wireFormat(k))return 1;
+              NSData *data=[NSJSONSerialization dataWithJSONObject:@{@"activation_key":k} options:0 error:NULL];
+              NSDictionary *body=[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+              if(![body[@"activation_key"] isEqualToString:expected])return 2;
+            }
+            if(wireFormat(canonicalKey([expected stringByAppendingString:@"X"])))return 3;
+          } return 0; }
+          EOF
+          } > "$RUNNER_TEMP/keytest.m"
+          xcrun clang -fobjc-arc -framework Foundation "$RUNNER_TEMP/keytest.m" -o "$RUNNER_TEMP/keytest"
+          "$RUNNER_TEMP/keytest"
       - name: Compile signed arm64e companion
         run: |
           xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework UIKit -framework Foundation v4-onekey/OneKeyOverlay.m -o OneKeyOverlay.dylib

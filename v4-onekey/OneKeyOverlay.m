@@ -4,7 +4,15 @@
 static IMP original,originalLogin;
 static char busyKey, inputKey;
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
+static BOOL wireFormat(NSString *value){
+ if(value.length!=19)return NO;
+ for(NSUInteger i=0;i<19;i++){unichar c=[value characterAtIndex:i];
+  if(i==4||i==9||i==14){if(c!='-')return NO;}
+  else if(!(('A'<=c&&c<='Z')||('2'<=c&&c<='9')))return NO;
+ }return YES;
+}
 static NSString *canonicalKey(NSString *raw){
+ if(wireFormat(raw))return [raw copy]; // Already matches the server: preserve exactly.
  if(!raw.length || raw.length>128)return nil;
  NSString *s=[[raw componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
  for(NSString *dash in @[@"‐",@"‑",@"‒",@"–",@"—",@"―",@"−",@"－"])s=[s stringByReplacingOccurrencesOfString:dash withString:@"-"];
@@ -52,13 +60,15 @@ static void login(id self,SEL cmd){
  UITextField *field=visibleInput(get(self,"window"));
  if(!field){UITextField *saved=objc_getAssociatedObject(self,&inputKey);if(saved.window&&!saved.hidden)field=saved;}
  if(!field){notice(self,@"Could not read the activation field. Close and reopen the overlay.");return;}
- NSString *key=canonicalKey(field.text);
- if(!key.length){notice(self,@"Paste the activation key into the field (up to 128 characters).");return;}
- field.text=key;
+ NSString *snapshot=[field.text copy];NSString *key=canonicalKey(snapshot);
+ if(!wireFormat(key)){notice(self,@"The field contains an extra or unsupported character. Clear it and paste the key directly from the bot.");return;}
+ NSData *body=[NSJSONSerialization dataWithJSONObject:@{@"activation_key":key} options:0 error:NULL];
+ NSDictionary *encoded=body?[NSJSONSerialization JSONObjectWithData:body options:0 error:NULL]:nil;
+ if(![encoded[@"activation_key"] isEqualToString:key]){notice(self,@"Could not encode the activation key.");return;}
  [field resignFirstResponder];objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  NSMutableURLRequest*r=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://v.fembabe.org/v1/auth/activate-key"]];
  r.HTTPMethod=@"POST";r.timeoutInterval=12;[r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
- r.HTTPBody=[NSJSONSerialization dataWithJSONObject:@{@"activation_key":key} options:0 error:NULL];
+ r.HTTPBody=body;
  // This diagnostic submission deliberately never grants camera authorization.
  NSURLSession *session=[NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
  [[session dataTaskWithRequest:r completionHandler:^(NSData*data,NSURLResponse*response,NSError*error){
