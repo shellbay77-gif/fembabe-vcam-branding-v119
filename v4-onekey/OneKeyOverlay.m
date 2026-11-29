@@ -1,7 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import "SignedProbe.h"
+#import "NativeConfigProbe.h"
 static IMP original,originalLogin;
 static char busyKey, inputKey;
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
@@ -35,6 +35,7 @@ static NSString *brandText(NSString *text){
  // Scope text changes to views in the v4 overlay, not global UIKit methods.
  text=[text stringByReplacingOccurrencesOfString:@"www.lordvcam.com" withString:@"v.fembabe.org" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
  text=[text stringByReplacingOccurrencesOfString:@"https://lordvcam.com" withString:@"https://v.fembabe.org" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.12"];
  return text;
 }
 static void labels(UIView *v){
@@ -44,7 +45,7 @@ static void labels(UIView *v){
  NSString *updated=brandText(l.text);if(![updated isEqualToString:l.text])l.text=updated;
  }
  if([v isKindOfClass:UIButton.class]){UIButton*b=(id)v;NSString*t=[b titleForState:UIControlStateNormal].lowercaseString;
- if([t containsString:@"login"]||[t containsString:@"log in"])[b setTitle:@"Activate" forState:UIControlStateNormal];
+  if([t containsString:@"login"]||[t containsString:@"log in"])[b setTitle:@"Test native config" forState:UIControlStateNormal];
  if([t containsString:@"create"]||[t containsString:@"register"])b.hidden=YES;
  for(NSNumber *state in @[@(UIControlStateNormal),@(UIControlStateHighlighted),@(UIControlStateSelected),@(UIControlStateDisabled)]){
   NSString *old=[b titleForState:state.unsignedIntegerValue];NSString *updated=brandText(old);
@@ -67,7 +68,7 @@ static void build(id self,SEL cmd){
  email.autocapitalizationType=UITextAutocapitalizationTypeAllCharacters;
  pass.hidden=YES;
  for(const char **p=(const char*[]){"saveCredsCheckbox","loginForgotButton","loginToggleButton","loginEmailNotice",NULL};*p;p++){UIView*v=get(self,*p);if([v isKindOfClass:UIView.class])v.hidden=YES;}
- UIButton*b=get(self,"accessButton");if([b isKindOfClass:UIButton.class])[b setTitle:@"Activate" forState:UIControlStateNormal];
+ UIButton*b=get(self,"accessButton");if([b isKindOfClass:UIButton.class])[b setTitle:@"Test native config" forState:UIControlStateNormal];
  UIView*top=email;while(top.superview)top=top.superview;labels(top);
 }
 static void notice(id owner,NSString*message){
@@ -75,33 +76,8 @@ static void notice(id owner,NSString*message){
 }
 static void login(id self,SEL cmd){
  if([objc_getAssociatedObject(self,&busyKey) boolValue])return;
- UITextField *field=visibleInput(get(self,"window"));
- if(!field){UITextField *saved=objc_getAssociatedObject(self,&inputKey);if(saved.window&&!saved.hidden)field=saved;}
- if(!field){notice(self,@"Could not read the activation field. Close and reopen the overlay.");return;}
- NSString *snapshot=[field.text copy];NSString *key=canonicalKey(snapshot);
- if(!wireFormat(key)){notice(self,@"The field contains an extra or unsupported character. Clear it and paste the key directly from the bot.");return;}
- [field resignFirstResponder];objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
- signedProbe(key,^(NSString*message){dispatch_async(dispatch_get_main_queue(),^{objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);notice(self,message);});});
- return;
- NSData *body=[NSJSONSerialization dataWithJSONObject:@{@"activation_key":key} options:0 error:NULL];
- NSDictionary *encoded=body?[NSJSONSerialization JSONObjectWithData:body options:0 error:NULL]:nil;
- if(![encoded[@"activation_key"] isEqualToString:key]){notice(self,@"Could not encode the activation key.");return;}
- [field resignFirstResponder];objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
- NSMutableURLRequest*r=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://v.fembabe.org/v1/auth/activate-key"]];
- r.HTTPMethod=@"POST";r.timeoutInterval=12;[r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
- r.HTTPBody=body;
- // This diagnostic submission deliberately never grants camera authorization.
- NSURLSession *session=[NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
- [[session dataTaskWithRequest:r completionHandler:^(NSData*data,NSURLResponse*response,NSError*error){
-  NSInteger status=[response isKindOfClass:NSHTTPURLResponse.class]?[(NSHTTPURLResponse*)response statusCode]:0;
-  dispatch_async(dispatch_get_main_queue(),^{objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    NSString *code=nil;if(data.length&&data.length<=8192){id obj=[NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];if([obj isKindOfClass:NSDictionary.class])code=obj[@"error"];}
-    NSString *message=@"Could not confirm activation. Try again later.";
-    if(!error&&status==401&&[code isEqual:@"invalid_activation_key"])message=@"Invalid or inactive activation key.";
-    if(!error&&status==503&&[code isEqual:@"signed_session_adapter_not_ready"])message=@"Key recognized. Signed activation is not available yet. Your timer has not been started by this check.";
-    notice(self,message);});
-  [session finishTasksAndInvalidate];
- }] resume];
+ objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ nativeConfigProbe(^(NSString*message){dispatch_async(dispatch_get_main_queue(),^{objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);notice(self,message);});});
 }
 static void install(unsigned attempt){
  Class c=NSClassFromString(@"AVSPresentationController");
