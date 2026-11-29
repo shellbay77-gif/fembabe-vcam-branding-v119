@@ -2,7 +2,12 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 static IMP original,originalLogin;
-static char busyKey;
+static char busyKey, inputKey;
+static UITextField *visibleInput(UIView *v){
+ if(!v||v.hidden||v.alpha<0.01)return nil;
+ if([v isKindOfClass:UITextField.class]&&[v.accessibilityLabel isEqualToString:@"Activation key"])return (UITextField*)v;
+ for(UIView *child in v.subviews){UITextField*f=visibleInput(child);if(f)return f;}return nil;
+}
 static id get(id o,const char *s){SEL sel=sel_registerName(s);return [o respondsToSelector:sel]?((id(*)(id,SEL))objc_msgSend)(o,sel):nil;}
 static void labels(UIView *v){
  if([v isKindOfClass:UILabel.class]){UILabel*l=(id)v;NSString*t=l.text.lowercaseString;
@@ -20,6 +25,7 @@ static void build(id self,SEL cmd){
  UITextField *email=get(self,"_avs_cfg_emailFld"),*pass=get(self,"_avs_cfg_passFld");
  if(![email isKindOfClass:UITextField.class]||![pass isKindOfClass:UITextField.class])return;
  email.placeholder=@"Paste activation key";email.accessibilityLabel=@"Activation key";
+ objc_setAssociatedObject(self,&inputKey,email,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  email.keyboardType=UIKeyboardTypeASCIICapable;email.autocorrectionType=UITextAutocorrectionTypeNo;
  email.autocapitalizationType=UITextAutocapitalizationTypeAllCharacters;
  pass.hidden=YES;
@@ -32,10 +38,12 @@ static void notice(id owner,NSString*message){
 }
 static void login(id self,SEL cmd){
  if([objc_getAssociatedObject(self,&busyKey) boolValue])return;
- UITextField *field=get(self,"_avs_cfg_emailFld");
+ UITextField *field=visibleInput(get(self,"window"));
+ if(!field){UITextField *saved=objc_getAssociatedObject(self,&inputKey);if(saved.window&&!saved.hidden)field=saved;}
+ if(!field){notice(self,@"Could not read the activation field. Close and reopen the overlay.");return;}
  NSString *key=[[field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
- NSPredicate *format=[NSPredicate predicateWithFormat:@"SELF MATCHES %@",@"[A-Z2-9]{4}(-[A-Z2-9]{4}){3}"];
- if(!key||![format evaluateWithObject:key]){notice(self,@"Enter your activation key in XXXX-XXXX-XXXX-XXXX format.");return;}
+ if(!key.length){notice(self,@"Enter an activation key first.");return;}
+ if(key.length>128){notice(self,@"Activation key is too long.");return;}
  [field resignFirstResponder];objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  NSMutableURLRequest*r=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://v.fembabe.org/v1/auth/activate-key"]];
  r.HTTPMethod=@"POST";r.timeoutInterval=12;[r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
