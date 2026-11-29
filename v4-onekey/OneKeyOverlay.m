@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import "SignedProbe.h"
 static IMP original,originalLogin;
 static char busyKey, inputKey;
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
@@ -79,6 +80,9 @@ static void login(id self,SEL cmd){
  if(!field){notice(self,@"Could not read the activation field. Close and reopen the overlay.");return;}
  NSString *snapshot=[field.text copy];NSString *key=canonicalKey(snapshot);
  if(!wireFormat(key)){notice(self,@"The field contains an extra or unsupported character. Clear it and paste the key directly from the bot.");return;}
+ [field resignFirstResponder];objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ signedProbe(key,^(NSString*message){dispatch_async(dispatch_get_main_queue(),^{objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);notice(self,message);});});
+ return;
  NSData *body=[NSJSONSerialization dataWithJSONObject:@{@"activation_key":key} options:0 error:NULL];
  NSDictionary *encoded=body?[NSJSONSerialization JSONObjectWithData:body options:0 error:NULL]:nil;
  if(![encoded[@"activation_key"] isEqualToString:key]){notice(self,@"Could not encode the activation key.");return;}
