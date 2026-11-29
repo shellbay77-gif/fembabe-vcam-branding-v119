@@ -102,7 +102,7 @@ static NSString *brandText(NSString *text){
  }
  text=[text stringByReplacingOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
  text=[text stringByReplacingOccurrencesOfString:@"@activation.invalid" withString:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.17"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.18"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -165,6 +165,43 @@ static void themeView(UIView *v){
  if([v isKindOfClass:UISlider.class])((UISlider*)v).minimumTrackTintColor=purple();
  for(UIView *child in v.subviews)themeView(child);
 }
+// The floating window must be branded before UIKit can expose its first frame.
+// Own-class overrides avoid changing UIKit behavior for other apps/windows.
+static IMP floatingSetHidden,floatingMakeVisible,floatingAddSubview;
+static void prepareFloatingWindow(UIWindow *window){
+ [CATransaction begin];[CATransaction setDisableActions:YES];
+ themeView(window);
+ [CATransaction commit];
+}
+static void floatingHidden(UIWindow *self,SEL cmd,BOOL hidden){
+ if(!hidden)prepareFloatingWindow(self);
+ ((void(*)(id,SEL,BOOL))floatingSetHidden)(self,cmd,hidden);
+}
+static void floatingVisible(UIWindow *self,SEL cmd){
+ prepareFloatingWindow(self);
+ ((void(*)(id,SEL))floatingMakeVisible)(self,cmd);
+}
+static void floatingSubview(UIWindow *self,SEL cmd,UIView *view){
+ // Decorate before attaching the button to a possibly already-visible window.
+ if([view isKindOfClass:UIButton.class])avatarButton((UIButton*)view);
+ themeView(view);
+ ((void(*)(id,SEL,id))floatingAddSubview)(self,cmd,view);
+}
+static BOOL installFloatingFirstFrame(void){
+ static BOOL installed;
+ if(installed)return YES;
+ Class c=NSClassFromString(@"AVSPassthroughWindow");if(!c)return NO;
+ Method hidden=class_getInstanceMethod(c,@selector(setHidden:));
+ Method visible=class_getInstanceMethod(c,@selector(makeKeyAndVisible));
+ Method add=class_getInstanceMethod(c,@selector(addSubview:));
+ if(!hidden||!visible||!add)return NO;
+ floatingSetHidden=method_getImplementation(hidden);floatingMakeVisible=method_getImplementation(visible);floatingAddSubview=method_getImplementation(add);
+ // AVSPassthroughWindow inherits these methods; add overrides on that class only.
+ if(!class_addMethod(c,@selector(setHidden:),(IMP)floatingHidden,method_getTypeEncoding(hidden)))return NO;
+ class_addMethod(c,@selector(makeKeyAndVisible),(IMP)floatingVisible,method_getTypeEncoding(visible));
+ class_addMethod(c,@selector(addSubview:),(IMP)floatingSubview,method_getTypeEncoding(add));
+ installed=YES;return YES;
+}
 typedef struct {Class cls;SEL sel;IMP original;} ThemeHook;
 static ThemeHook themeHooks[32];static unsigned themeHookCount;
 static IMP savedThemeIMP(id self,SEL cmd){for(unsigned i=0;i<themeHookCount;i++)if(themeHooks[i].sel==cmd&&[self isKindOfClass:themeHooks[i].cls])return themeHooks[i].original;return NULL;}
@@ -175,7 +212,10 @@ static void themeOwnedWindows(id self){
   UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
 }
 static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
-static void themeObjectArg(id self,SEL cmd,id value){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);themeView(value);themeOwnedWindows(self);}
+static void themeObjectArg(id self,SEL cmd,id value){
+ if(cmd==sel_registerName("setFloatingButton:")&&[value isKindOfClass:UIButton.class])avatarButton(value);
+ IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);themeView(value);themeOwnedWindows(self);
+}
 static void addThemeHook(Class c,const char *name,BOOL objectArg){
  Method m=c?class_getInstanceMethod(c,sel_registerName(name)):NULL;
  if(!m||themeHookCount>=32||method_getNumberOfArguments(m)!=(objectArg?3:2))return;
@@ -277,6 +317,7 @@ static void login(id self,SEL cmd){
  objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static void install(unsigned attempt){
+ installFloatingFirstFrame();
  Class c=NSClassFromString(@"AVSPresentationController");
  Method m=c?class_getInstanceMethod(c,sel_registerName("buildAndShow")):NULL;
  Method l=c?class_getInstanceMethod(c,sel_registerName("handleLogin")):NULL;
@@ -309,4 +350,8 @@ static void install(unsigned attempt){
   return;}
  if(attempt<40)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/4),dispatch_get_main_queue(),^{install(attempt+1);});
 }
-__attribute__((constructor))static void init(){dispatch_async(dispatch_get_main_queue(),^{install(0);});}
+__attribute__((constructor))static void init(){
+ // Install interception synchronously; view/image work still occurs on UIKit's
+ // main-thread creation path, never here during image loading.
+ installFloatingFirstFrame();install(0);
+}
