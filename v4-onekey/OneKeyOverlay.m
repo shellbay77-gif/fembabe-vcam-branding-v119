@@ -5,22 +5,13 @@ static IMP original,originalLogin;
 static char busyKey, inputKey;
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
 static NSString *canonicalKey(NSString *raw){
- if(!raw || raw.length>128)return nil;
- NSMutableString *s=[NSMutableString string];
- NSCharacterSet *space=NSCharacterSet.whitespaceAndNewlineCharacterSet;
- for(NSUInteger i=0;i<raw.length;i++){
-  unichar c=[raw characterAtIndex:i];
-  if([space characterIsMember:c]||c==0x200b||c==0xfeff)continue;
-  if(c>=0x2010&&c<=0x2015)c='-';
-  if(c==0x2212||c==0xff0d||c==0x2011)c='-';
-  if(c>='a'&&c<='z')c-='a'-'A';
-  if(!(c=='-'||(c>='A'&&c<='Z')||(c>='2'&&c<='9')))return nil;
-  [s appendFormat:@"%C",c];
- }
- NSArray *groups=[s componentsSeparatedByString:@"-"];
- if(groups.count==4){for(NSString*g in groups)if(g.length!=4)return nil;return s;}
- if(groups.count!=1||s.length!=16)return nil;
- return [NSString stringWithFormat:@"%@-%@-%@-%@",[s substringToIndex:4],[s substringWithRange:NSMakeRange(4,4)],[s substringWithRange:NSMakeRange(8,4)],[s substringFromIndex:12]];
+ if(!raw.length || raw.length>128)return nil;
+ NSString *s=[[raw componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+ for(NSString *dash in @[@"‐",@"‑",@"‒",@"–",@"—",@"―",@"−",@"－"])s=[s stringByReplacingOccurrencesOfString:dash withString:@"-"];
+ for(NSString *zero in @[@"\u200b",@"\ufeff"])s=[s stringByReplacingOccurrencesOfString:zero withString:@""];
+ s=s.uppercaseString;
+ if(s.length==16&&![s containsString:@"-"])return [NSString stringWithFormat:@"%@-%@-%@-%@",[s substringToIndex:4],[s substringWithRange:NSMakeRange(4,4)],[s substringWithRange:NSMakeRange(8,4)],[s substringFromIndex:12]];
+ return s;
 }
 static UITextField *visibleInput(UIView *v){
  if(!v||v.hidden||v.alpha<0.01)return nil;
@@ -62,7 +53,7 @@ static void login(id self,SEL cmd){
  if(!field){UITextField *saved=objc_getAssociatedObject(self,&inputKey);if(saved.window&&!saved.hidden)field=saved;}
  if(!field){notice(self,@"Could not read the activation field. Close and reopen the overlay.");return;}
  NSString *key=canonicalKey(field.text);
- if(!key){notice(self,@"Check the key: enter four groups of four letters or digits, for example TEST-TEST-TEST-TEST.");return;}
+ if(!key.length){notice(self,@"Paste the activation key into the field (up to 128 characters).");return;}
  field.text=key;
  [field resignFirstResponder];objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  NSMutableURLRequest*r=[NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://v.fembabe.org/v1/auth/activate-key"]];
