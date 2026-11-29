@@ -1,7 +1,6 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import "NativeConfigProbe.h"
 static IMP original,originalLogin;
 static char busyKey, inputKey;
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
@@ -35,7 +34,7 @@ static NSString *brandText(NSString *text){
  // Scope text changes to views in the v4 overlay, not global UIKit methods.
  text=[text stringByReplacingOccurrencesOfString:@"www.lordvcam.com" withString:@"v.fembabe.org" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
  text=[text stringByReplacingOccurrencesOfString:@"https://lordvcam.com" withString:@"https://v.fembabe.org" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.12"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.13"];
  return text;
 }
 static void labels(UIView *v){
@@ -45,7 +44,7 @@ static void labels(UIView *v){
  NSString *updated=brandText(l.text);if(![updated isEqualToString:l.text])l.text=updated;
  }
  if([v isKindOfClass:UIButton.class]){UIButton*b=(id)v;NSString*t=[b titleForState:UIControlStateNormal].lowercaseString;
-  if([t containsString:@"login"]||[t containsString:@"log in"])[b setTitle:@"Test native config" forState:UIControlStateNormal];
+  if([t containsString:@"login"]||[t containsString:@"log in"])[b setTitle:@"Activate test key" forState:UIControlStateNormal];
  if([t containsString:@"create"]||[t containsString:@"register"])b.hidden=YES;
  for(NSNumber *state in @[@(UIControlStateNormal),@(UIControlStateHighlighted),@(UIControlStateSelected),@(UIControlStateDisabled)]){
   NSString *old=[b titleForState:state.unsignedIntegerValue];NSString *updated=brandText(old);
@@ -68,7 +67,10 @@ static void build(id self,SEL cmd){
  email.autocapitalizationType=UITextAutocapitalizationTypeAllCharacters;
  pass.hidden=YES;
  for(const char **p=(const char*[]){"saveCredsCheckbox","loginForgotButton","loginToggleButton","loginEmailNotice",NULL};*p;p++){UIView*v=get(self,*p);if([v isKindOfClass:UIView.class])v.hidden=YES;}
- UIButton*b=get(self,"accessButton");if([b isKindOfClass:UIButton.class])[b setTitle:@"Test native config" forState:UIControlStateNormal];
+ UIButton*b=get(self,"accessButton");if([b isKindOfClass:UIButton.class])[b setTitle:@"Activate test key" forState:UIControlStateNormal];
+ // Do not expose an internal credential alias as a second credential to users.
+ NSString *suffix=@"@activation.invalid";
+ if([email.text hasSuffix:suffix])email.text=[email.text substringToIndex:email.text.length-suffix.length];
  UIView*top=email;while(top.superview)top=top.superview;labels(top);
 }
 static void notice(id owner,NSString*message){
@@ -76,8 +78,22 @@ static void notice(id owner,NSString*message){
 }
 static void login(id self,SEL cmd){
  if([objc_getAssociatedObject(self,&busyKey) boolValue])return;
+ UITextField *visible=visibleInput(get(self,"window"));
+ UITextField *email=get(self,"_avs_cfg_emailFld"),*password=get(self,"_avs_cfg_passFld");
+ if(!visible||![email isKindOfClass:UITextField.class]||![password isKindOfClass:UITextField.class]){notice(self,@"Reopen the activation overlay and try again.");return;}
+ NSString *raw=[visible.text copy];NSString *suffix=@"@activation.invalid";
+ if([raw hasSuffix:suffix])raw=[raw substringToIndex:raw.length-suffix.length];
+ NSString *key=canonicalKey(raw);
+ if(!wireFormat(key)){notice(self,@"Paste a test activation key in XXXX-XXXX-XXXX-XXXX format.");return;}
+ SEL inflight=sel_registerName("authInFlight");
+ if([self respondsToSelector:inflight]&&((BOOL(*)(id,SEL))objc_msgSend)(self,inflight))return;
+ // Preserve the original request builder, device proof, response handler,
+ // session persistence and original camera authorization checks.
+ // The .invalid alias is only an adapter for the original email validation.
+ email.text=[key stringByAppendingString:suffix];password.text=key;
  objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
- nativeConfigProbe(^(NSString*message){dispatch_async(dispatch_get_main_queue(),^{objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);notice(self,message);});});
+ ((void(*)(id,SEL))originalLogin)(self,cmd);
+ objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static void install(unsigned attempt){
  Class c=NSClassFromString(@"AVSPresentationController");
