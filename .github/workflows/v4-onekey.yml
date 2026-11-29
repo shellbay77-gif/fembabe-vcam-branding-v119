@@ -1,0 +1,18 @@
+name: Build v4 one-key companion
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ldid
+      - name: Compile signed arm64e companion
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework UIKit -framework Foundation v4-onekey/OneKeyOverlay.m -o OneKeyOverlay.dylib
+          ldid -S OneKeyOverlay.dylib
+          lipo -info OneKeyOverlay.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v4-onekey-arm64e
+          path: OneKeyOverlay.dylib
