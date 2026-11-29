@@ -2,11 +2,37 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
 static IMP original,originalLogin;
 static IMP originalExpired;
 static char busyKey, inputKey;
 static UIColor *purple(void){return [UIColor colorWithRed:0.60 green:0.26 blue:0.92 alpha:1];}
 static UIColor *purpleSurface(void){return [UIColor colorWithRed:0.16 green:0.065 blue:0.25 alpha:0.96];}
+static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
+static UIImage *avatarImage(void){
+ static UIImage *image;static dispatch_once_t once;
+ dispatch_once(&once,^{Dl_info info;if(dladdr((const void *)&avatarImage,&info)&&info.dli_fname){
+  NSString *directory=[@(info.dli_fname) stringByDeletingLastPathComponent];
+  image=[[UIImage imageWithContentsOfFile:[directory stringByAppendingPathComponent:@"FemBabeAvatar.png"]] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+ }});return image;
+}
+static void avatarButton(UIButton *button){
+ UIImage *image=avatarImage();if(!image)return;
+ const NSInteger tag=0x46424156;
+ UIImageView *view=(id)[button viewWithTag:tag];
+ if(!view){view=[[UIImageView alloc]initWithImage:image];view.tag=tag;view.userInteractionEnabled=NO;[button addSubview:view];}
+ CGFloat side=MIN(button.bounds.size.width,button.bounds.size.height)-6;
+ if(side<8)return;
+ view.frame=CGRectMake((button.bounds.size.width-side)/2,(button.bounds.size.height-side)/2,side,side);
+ view.contentMode=UIViewContentModeScaleAspectFill;view.clipsToBounds=YES;view.layer.cornerRadius=side/2;
+ view.layer.borderColor=bubbleOutline().CGColor;view.layer.borderWidth=1;
+ button.backgroundColor=purpleSurface();button.tintColor=purple();
+ button.layer.cornerRadius=MIN(button.bounds.size.width,button.bounds.size.height)/2;
+ button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1.25;
+ for(NSNumber *state in @[@0,@1,@2,@4]){[button setImage:nil forState:state.unsignedIntegerValue];}
+ [button bringSubviewToFront:view];
+}
+static BOOL crownImage(UIImage *image){return image&&[[image.description lowercaseString] containsString:@"crown"];}
 static void openBot(id self,SEL cmd){[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://t.me/FemBabeVCAM_bot"] options:@{} completionHandler:nil];}
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
 static BOOL wireFormat(NSString *value){
@@ -50,7 +76,7 @@ static NSString *brandText(NSString *text){
  }
  text=[text stringByReplacingOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
  text=[text stringByReplacingOccurrencesOfString:@"@activation.invalid" withString:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.15"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.16"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -60,6 +86,7 @@ static BOOL paymentText(NSString *text){
 }
 static void themeLayers(CALayer *layer,unsigned depth){
  if(depth>5)return;
+ if(layer.borderWidth>0)layer.borderColor=bubbleOutline().CGColor;
  if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)[UIColor colorWithRed:0.36 green:0.12 blue:0.59 alpha:0.98].CGColor,(id)purpleSurface().CGColor];
  for(CALayer *child in layer.sublayers)themeLayers(child,depth+1);
 }
@@ -72,7 +99,7 @@ static void themeView(UIView *v){
  if([v isKindOfClass:UIVisualEffectView.class]){
   UIVisualEffectView *blur=(id)v;
   blur.contentView.backgroundColor=[purpleSurface() colorWithAlphaComponent:0.86];
-  blur.layer.borderColor=[purple() colorWithAlphaComponent:0.55].CGColor;
+   blur.layer.borderColor=bubbleOutline().CGColor;
   blur.layer.borderWidth=1;
  }
  if([v isKindOfClass:UILabel.class]){
@@ -84,13 +111,30 @@ static void themeView(UIView *v){
    NSString *updated=brandText(a.string);
    if(![updated isEqualToString:a.string]){[a replaceCharactersInRange:NSMakeRange(0,a.length) withString:updated];label.attributedText=a;}
   }
+  // Header crowns may be text glyphs rather than SF Symbols.
+  NSString *text=label.attributedText.string?:label.text;
+  for(NSString *glyph in (text.length?@[@"👑",@"♛",@"♕"]:@[])){
+   NSRange range=[text rangeOfString:glyph];
+   if(range.location!=NSNotFound&&avatarImage()){
+    NSMutableAttributedString *a=label.attributedText?[label.attributedText mutableCopy]:[[NSMutableAttributedString alloc]initWithString:text attributes:@{NSFontAttributeName:label.font,NSForegroundColorAttributeName:label.textColor}];
+    NSTextAttachment *attachment=[NSTextAttachment new];attachment.image=avatarImage();CGFloat size=label.font.lineHeight;
+    attachment.bounds=CGRectMake(0,-3,size,size);[a replaceCharactersInRange:range withAttributedString:[NSAttributedString attributedStringWithAttachment:attachment]];
+    label.attributedText=a;break;
+   }
+  }
  }
  if([v isKindOfClass:UIButton.class]){
   UIButton *b=(id)v;
   for(NSNumber *state in @[@0,@1,@2,@4]){NSString *old=[b titleForState:state.unsignedIntegerValue];if(old){NSString *updated=brandText(old);if(![updated isEqualToString:old])[b setTitle:updated forState:state.unsignedIntegerValue];if(paymentText(updated))b.hidden=YES;}}
   CGFloat w=CGRectGetWidth(b.bounds),h=CGRectGetHeight(b.bounds);
-  if(w>75&&h>=28){b.backgroundColor=[purple() colorWithAlphaComponent:0.30];b.layer.borderColor=[purple() colorWithAlphaComponent:0.65].CGColor;b.layer.borderWidth=1;}
- }
+   if(w>75&&h>=28){b.backgroundColor=[purple() colorWithAlphaComponent:0.30];b.layer.borderColor=bubbleOutline().CGColor;b.layer.borderWidth=1;}
+   if(crownImage([b imageForState:UIControlStateNormal])||[b viewWithTag:0x46424156])avatarButton(b);
+  }
+ if([v isKindOfClass:UIImageView.class]&&v.tag!=0x46424156){UIImageView *image=(id)v;if(crownImage(image.image)&&avatarImage()){
+  image.image=avatarImage();image.contentMode=UIViewContentModeScaleAspectFill;image.clipsToBounds=YES;
+  image.layer.cornerRadius=MIN(image.bounds.size.width,image.bounds.size.height)/2;
+  image.layer.borderColor=bubbleOutline().CGColor;image.layer.borderWidth=1;
+ }}
  if([v isKindOfClass:UISwitch.class])((UISwitch*)v).onTintColor=purple();
  if([v isKindOfClass:UISlider.class])((UISlider*)v).minimumTrackTintColor=purple();
  for(UIView *child in v.subviews)themeView(child);
@@ -102,7 +146,7 @@ static void themeOwnedWindows(id self){
  for(const char **p=(const char*[]){"window","menuWindow","panelWindow","buttonWindow","mediaListWindow","alertHostWindow",NULL};*p;p++)themeView(get(self,*p));
  for(const char **p=(const char*[]){"blurView","panelBlur",NULL};*p;p++)themeView(get(self,*p));
  UIView *wallet=get(self,"walletButton");if([wallet isKindOfClass:UIView.class])wallet.hidden=YES;
- UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){floating.backgroundColor=purpleSurface();floating.layer.borderColor=purple().CGColor;floating.layer.borderWidth=1.5;}
+  UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
 }
 static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
 static void themeObjectArg(id self,SEL cmd,id value){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);themeView(value);themeOwnedWindows(self);}
@@ -223,7 +267,7 @@ static void install(unsigned attempt){
    Class panel=NSClassFromString(@"AVSPreferencePanel"),overlay=NSClassFromString(@"AVSAccessibilityOverlay");
    for(Class cls in @[panel?:NSObject.class,overlay?:NSObject.class]){
     addThemeHook(cls,"show",NO);
-    for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:",NULL};*p;p++)addThemeHook(cls,*p,YES);
+    for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:","setFloatingButton:",NULL};*p;p++)addThemeHook(cls,*p,YES);
    }
    addThemeHook(overlay,"_avs_ov_showPnl",NO);addThemeHook(overlay,"showMediaSlotsList",NO);
    Method walletTapped=panel?class_getInstanceMethod(panel,sel_registerName("walletTapped")):NULL;if(walletTapped)method_setImplementation(walletTapped,(IMP)openBot);
