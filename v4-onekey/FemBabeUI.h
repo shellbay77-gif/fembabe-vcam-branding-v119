@@ -16,20 +16,46 @@ static UIImage *avatarImage(void){
   image=[[UIImage imageWithContentsOfFile:[directory stringByAppendingPathComponent:@"FemBabeAvatar.png"]] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
  }});return image;
 }
+static UIImage *sizedAvatar(CGFloat side){
+ UIImage *source=avatarImage();if(!source)return nil;
+ // Text attachments must never retain the source image's 256-point natural size.
+ UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(side,side)];
+ return [[renderer imageWithActions:^(UIGraphicsImageRendererContext *context){[source drawInRect:CGRectMake(0,0,side,side)];}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+@interface FemBabeAvatarView : UIView
+@end
+@implementation FemBabeAvatarView
+- (void)layoutSubviews{
+ [super layoutSubviews];
+ if(!self.superview)return;
+ CGRect bounds=self.superview.bounds;CGFloat side=MIN(bounds.size.width,bounds.size.height)-6;
+ side=MAX(0,MIN(64,side));
+ CGRect frame=CGRectMake((bounds.size.width-side)/2,(bounds.size.height-side)/2,side,side);
+ if(!CGRectEqualToRect(self.frame,frame))self.frame=frame;
+ self.layer.cornerRadius=side/2;self.layer.masksToBounds=YES;
+}
+@end
 static void avatarButton(UIButton *button){
  UIImage *image=avatarImage();if(!image)return;
  const NSInteger tag=0x46424156;
- UIImageView *view=(id)[button viewWithTag:tag];
- if(!view){view=[[UIImageView alloc]initWithImage:image];view.tag=tag;view.userInteractionEnabled=NO;[button addSubview:view];}
+ UIView *view=[button viewWithTag:tag];
+ if(view&&![view isKindOfClass:FemBabeAvatarView.class]){[view removeFromSuperview];view=nil;}
  CGFloat side=MIN(button.bounds.size.width,button.bounds.size.height)-6;
  if(side<8)return;
+ side=MIN(64,side);
+ if(!view){view=[[FemBabeAvatarView alloc]initWithFrame:CGRectMake(3,3,side,side)];view.tag=tag;view.userInteractionEnabled=NO;
+  view.layer.contents=(id)sizedAvatar(side).CGImage;view.layer.contentsGravity=kCAGravityResizeAspectFill;
+  view.clipsToBounds=YES;view.layer.cornerRadius=side/2;[button addSubview:view];}
  view.frame=CGRectMake((button.bounds.size.width-side)/2,(button.bounds.size.height-side)/2,side,side);
- view.contentMode=UIViewContentModeScaleAspectFill;view.clipsToBounds=YES;view.layer.cornerRadius=side/2;
+ view.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
+ view.clipsToBounds=YES;view.layer.cornerRadius=side/2;
  view.layer.borderColor=bubbleOutline().CGColor;view.layer.borderWidth=1;
  button.backgroundColor=purpleSurface();button.tintColor=purple();
  button.layer.cornerRadius=MIN(button.bounds.size.width,button.bounds.size.height)/2;
  button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1.25;
- for(NSNumber *state in @[@0,@1,@2,@4]){[button setImage:nil forState:state.unsignedIntegerValue];}
+ button.clipsToBounds=YES;
+ for(NSNumber *state in @[@0,@1,@2,@4,@5]){[button setImage:nil forState:state.unsignedIntegerValue];[button setBackgroundImage:nil forState:state.unsignedIntegerValue];}
+ button.imageView.hidden=YES;
  [button bringSubviewToFront:view];
 }
 static BOOL crownImage(UIImage *image){return image&&[[image.description lowercaseString] containsString:@"crown"];}
@@ -76,7 +102,7 @@ static NSString *brandText(NSString *text){
  }
  text=[text stringByReplacingOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
  text=[text stringByReplacingOccurrencesOfString:@"@activation.invalid" withString:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.16"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.17"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -104,7 +130,7 @@ static void themeView(UIView *v){
  }
  if([v isKindOfClass:UILabel.class]){
   UILabel *label=(id)v;NSString *old=label.text;
-  if(old){NSString *updated=brandText(old);if(![old isEqualToString:updated])label.text=updated;
+   if(old){NSString *updated=brandText(old);if(![old isEqualToString:updated])label.text=updated;
    if(paymentText(updated))label.hidden=YES;}
   if(label.attributedText.length){
    NSMutableAttributedString *a=[label.attributedText mutableCopy];
@@ -117,7 +143,7 @@ static void themeView(UIView *v){
    NSRange range=[text rangeOfString:glyph];
    if(range.location!=NSNotFound&&avatarImage()){
     NSMutableAttributedString *a=label.attributedText?[label.attributedText mutableCopy]:[[NSMutableAttributedString alloc]initWithString:text attributes:@{NSFontAttributeName:label.font,NSForegroundColorAttributeName:label.textColor}];
-    NSTextAttachment *attachment=[NSTextAttachment new];attachment.image=avatarImage();CGFloat size=label.font.lineHeight;
+     CGFloat size=MIN(24,label.font.lineHeight);NSTextAttachment *attachment=[NSTextAttachment new];attachment.image=sizedAvatar(size);
     attachment.bounds=CGRectMake(0,-3,size,size);[a replaceCharactersInRange:range withAttributedString:[NSAttributedString attributedStringWithAttachment:attachment]];
     label.attributedText=a;break;
    }
@@ -131,7 +157,7 @@ static void themeView(UIView *v){
    if(crownImage([b imageForState:UIControlStateNormal])||[b viewWithTag:0x46424156])avatarButton(b);
   }
  if([v isKindOfClass:UIImageView.class]&&v.tag!=0x46424156){UIImageView *image=(id)v;if(crownImage(image.image)&&avatarImage()){
-  image.image=avatarImage();image.contentMode=UIViewContentModeScaleAspectFill;image.clipsToBounds=YES;
+   image.image=sizedAvatar(MIN(44,MAX(12,MIN(image.bounds.size.width,image.bounds.size.height))));image.contentMode=UIViewContentModeScaleAspectFill;image.clipsToBounds=YES;
   image.layer.cornerRadius=MIN(image.bounds.size.width,image.bounds.size.height)/2;
   image.layer.borderColor=bubbleOutline().CGColor;image.layer.borderWidth=1;
  }}
@@ -162,6 +188,11 @@ static void labels(UIView *v){
  if([t isEqual:@"password"]||[t isEqual:@"save login & password"])l.hidden=YES;
  NSString *updated=brandText(l.text);if(![updated isEqualToString:l.text])l.text=updated;
  }
+ if([v isKindOfClass:UITextField.class]){
+  UITextField *field=(id)v;NSString *value=field.text;
+  if([value hasSuffix:@"@activation.invalid"])field.text=[value substringToIndex:value.length-@"@activation.invalid".length];
+  NSString *placeholder=field.placeholder;if([placeholder hasSuffix:@"@activation.invalid"])field.placeholder=[placeholder substringToIndex:placeholder.length-@"@activation.invalid".length];
+ }
  if([v isKindOfClass:UIButton.class]){UIButton*b=(id)v;NSString*t=[b titleForState:UIControlStateNormal].lowercaseString;
    if([t containsString:@"login"]||[t containsString:@"log in"])[b setTitle:@"Activate key" forState:UIControlStateNormal];
  if([t containsString:@"create"]||[t containsString:@"register"])b.hidden=YES;
@@ -180,7 +211,8 @@ static void build(id self,SEL cmd){
   // buildAndShow dispatches multiple screen modes. Transform only the login UI.
   if(integerValue(self,"currentMode")!=0)return;
  UITextField *email=get(self,"_avs_cfg_emailFld"),*pass=get(self,"_avs_cfg_passFld");
- if(![email isKindOfClass:UITextField.class]||![pass isKindOfClass:UITextField.class])return;
+  if(![email isKindOfClass:UITextField.class]||![pass isKindOfClass:UITextField.class])return;
+  if([email.text hasSuffix:@"@activation.invalid"])email.text=[email.text substringToIndex:email.text.length-@"@activation.invalid".length];
  email.placeholder=@"Paste activation key";email.accessibilityLabel=@"Activation key";
  objc_setAssociatedObject(self,&inputKey,email,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  email.keyboardType=UIKeyboardTypeASCIICapable;email.autocorrectionType=UITextAutocorrectionTypeNo;
