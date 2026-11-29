@@ -1,0 +1,236 @@
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <QuartzCore/QuartzCore.h>
+static IMP original,originalLogin;
+static IMP originalExpired;
+static char busyKey, inputKey;
+static UIColor *purple(void){return [UIColor colorWithRed:0.60 green:0.26 blue:0.92 alpha:1];}
+static UIColor *purpleSurface(void){return [UIColor colorWithRed:0.16 green:0.065 blue:0.25 alpha:0.96];}
+static void openBot(id self,SEL cmd){[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://t.me/FemBabeVCAM_bot"] options:@{} completionHandler:nil];}
+// Accept the two common paste shapes. Never guess substitutions like 0 -> O.
+static BOOL wireFormat(NSString *value){
+ if(value.length!=19)return NO;
+ for(NSUInteger i=0;i<19;i++){unichar c=[value characterAtIndex:i];
+  if(i==4||i==9||i==14){if(c!='-')return NO;}
+  else if(!(('A'<=c&&c<='Z')||('2'<=c&&c<='9')))return NO;
+ }return YES;
+}
+static NSString *canonicalKey(NSString *raw){
+ if(raw.length>128)return nil;
+ if(raw.length && [raw characterAtIndex:raw.length-1]==0)raw=[raw substringToIndex:raw.length-1];
+ if(wireFormat(raw))return [raw copy]; // Already matches the server: preserve exactly.
+ if(!raw.length || raw.length>128)return nil;
+ NSString *s=[[raw componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] componentsJoinedByString:@""];
+ for(NSString *dash in @[@"‐",@"‑",@"‒",@"–",@"—",@"―",@"−",@"－"])s=[s stringByReplacingOccurrencesOfString:dash withString:@"-"];
+ for(NSString *zero in @[@"\u200b",@"\ufeff"])s=[s stringByReplacingOccurrencesOfString:zero withString:@""];
+ s=s.uppercaseString;
+ if(s.length==16&&![s containsString:@"-"])return [NSString stringWithFormat:@"%@-%@-%@-%@",[s substringToIndex:4],[s substringWithRange:NSMakeRange(4,4)],[s substringWithRange:NSMakeRange(8,4)],[s substringFromIndex:12]];
+ return s;
+}
+static UITextField *visibleInput(UIView *v){
+ if(!v||v.hidden||v.alpha<0.01)return nil;
+ if([v isKindOfClass:UITextField.class]&&[v.accessibilityLabel isEqualToString:@"Activation key"])return (UITextField*)v;
+ for(UIView *child in v.subviews){UITextField*f=visibleInput(child);if(f)return f;}return nil;
+}
+static id get(id o,const char *s){SEL sel=sel_registerName(s);return [o respondsToSelector:sel]?((id(*)(id,SEL))objc_msgSend)(o,sel):nil;}
+static NSInteger integerValue(id o,const char *s){SEL sel=sel_registerName(s);return [o respondsToSelector:sel]?((NSInteger(*)(id,SEL))objc_msgSend)(o,sel):0;}
+static BOOL keyExpired(void){
+ Class c=NSClassFromString(@"AVSServiceConfiguration");
+ return c&&integerValue(get(c,"shared"),"_avs_cfg_st")==2;
+}
+static NSString *brandText(NSString *text){
+ if(!text)return nil;
+ // Scope text changes to views in the v4 overlay, not global UIKit methods.
+ // Construct legacy matching patterns from fragments; do not retain old URLs.
+ NSString *legacy=[@"lord" stringByAppendingString:@"vcam"];
+ for(NSString *prefix in @[@"https://www.",@"https://",@"www.",@""]){
+  NSString *host=[NSString stringWithFormat:@"%@%@.com",prefix,legacy];
+  text=[text stringByReplacingOccurrencesOfString:host withString:([prefix hasPrefix:@"https"]?@"https://v.fembabe.org":@"v.fembabe.org") options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
+ }
+ text=[text stringByReplacingOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
+ text=[text stringByReplacingOccurrencesOfString:@"@activation.invalid" withString:@""];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.15"];
+ return text;
+}
+static BOOL paymentText(NSString *text){
+ NSString *s=text.lowercaseString;
+ for(NSString *word in @[@"wallet",@"recharge",@"buy plan",@"purchase plan",@"balance",@"pix",@"crypto",@"choose your currency"])if([s containsString:word])return YES;
+ return NO;
+}
+static void themeLayers(CALayer *layer,unsigned depth){
+ if(depth>5)return;
+ if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)[UIColor colorWithRed:0.36 green:0.12 blue:0.59 alpha:0.98].CGColor,(id)purpleSurface().CGColor];
+ for(CALayer *child in layer.sublayers)themeLayers(child,depth+1);
+}
+static void themeView(UIView *v){
+ if(![v isKindOfClass:UIView.class])return;
+ v.tintColor=purple();
+ CGFloat red,green,blue,alpha;
+ if(v.backgroundColor&&[v.backgroundColor getRed:&red green:&green blue:&blue alpha:&alpha]&&alpha>0.15&&fabs(red-green)<0.06&&fabs(green-blue)<0.06&&red<0.65&&!([v isKindOfClass:UIWindow.class]))v.backgroundColor=[purpleSurface() colorWithAlphaComponent:alpha];
+ themeLayers(v.layer,0);
+ if([v isKindOfClass:UIVisualEffectView.class]){
+  UIVisualEffectView *blur=(id)v;
+  blur.contentView.backgroundColor=[purpleSurface() colorWithAlphaComponent:0.86];
+  blur.layer.borderColor=[purple() colorWithAlphaComponent:0.55].CGColor;
+  blur.layer.borderWidth=1;
+ }
+ if([v isKindOfClass:UILabel.class]){
+  UILabel *label=(id)v;NSString *old=label.text;
+  if(old){NSString *updated=brandText(old);if(![old isEqualToString:updated])label.text=updated;
+   if(paymentText(updated))label.hidden=YES;}
+  if(label.attributedText.length){
+   NSMutableAttributedString *a=[label.attributedText mutableCopy];
+   NSString *updated=brandText(a.string);
+   if(![updated isEqualToString:a.string]){[a replaceCharactersInRange:NSMakeRange(0,a.length) withString:updated];label.attributedText=a;}
+  }
+ }
+ if([v isKindOfClass:UIButton.class]){
+  UIButton *b=(id)v;
+  for(NSNumber *state in @[@0,@1,@2,@4]){NSString *old=[b titleForState:state.unsignedIntegerValue];if(old){NSString *updated=brandText(old);if(![updated isEqualToString:old])[b setTitle:updated forState:state.unsignedIntegerValue];if(paymentText(updated))b.hidden=YES;}}
+  CGFloat w=CGRectGetWidth(b.bounds),h=CGRectGetHeight(b.bounds);
+  if(w>75&&h>=28){b.backgroundColor=[purple() colorWithAlphaComponent:0.30];b.layer.borderColor=[purple() colorWithAlphaComponent:0.65].CGColor;b.layer.borderWidth=1;}
+ }
+ if([v isKindOfClass:UISwitch.class])((UISwitch*)v).onTintColor=purple();
+ if([v isKindOfClass:UISlider.class])((UISlider*)v).minimumTrackTintColor=purple();
+ for(UIView *child in v.subviews)themeView(child);
+}
+typedef struct {Class cls;SEL sel;IMP original;} ThemeHook;
+static ThemeHook themeHooks[32];static unsigned themeHookCount;
+static IMP savedThemeIMP(id self,SEL cmd){for(unsigned i=0;i<themeHookCount;i++)if(themeHooks[i].sel==cmd&&[self isKindOfClass:themeHooks[i].cls])return themeHooks[i].original;return NULL;}
+static void themeOwnedWindows(id self){
+ for(const char **p=(const char*[]){"window","menuWindow","panelWindow","buttonWindow","mediaListWindow","alertHostWindow",NULL};*p;p++)themeView(get(self,*p));
+ for(const char **p=(const char*[]){"blurView","panelBlur",NULL};*p;p++)themeView(get(self,*p));
+ UIView *wallet=get(self,"walletButton");if([wallet isKindOfClass:UIView.class])wallet.hidden=YES;
+ UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){floating.backgroundColor=purpleSurface();floating.layer.borderColor=purple().CGColor;floating.layer.borderWidth=1.5;}
+}
+static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
+static void themeObjectArg(id self,SEL cmd,id value){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);themeView(value);themeOwnedWindows(self);}
+static void addThemeHook(Class c,const char *name,BOOL objectArg){
+ Method m=c?class_getInstanceMethod(c,sel_registerName(name)):NULL;
+ if(!m||themeHookCount>=32||method_getNumberOfArguments(m)!=(objectArg?3:2))return;
+ themeHooks[themeHookCount++]=(ThemeHook){c,sel_registerName(name),method_getImplementation(m)};
+ method_setImplementation(m,objectArg?(IMP)themeObjectArg:(IMP)themeNoArgs);
+}
+static void labels(UIView *v){
+ if([v isKindOfClass:UILabel.class]){UILabel*l=(id)v;NSString*t=l.text.lowercaseString;
+ if([t isEqual:@"email"]||[t isEqual:@"e-mail"])l.text=@"ACTIVATION KEY";
+ if([t isEqual:@"password"]||[t isEqual:@"save login & password"])l.hidden=YES;
+ NSString *updated=brandText(l.text);if(![updated isEqualToString:l.text])l.text=updated;
+ }
+ if([v isKindOfClass:UIButton.class]){UIButton*b=(id)v;NSString*t=[b titleForState:UIControlStateNormal].lowercaseString;
+   if([t containsString:@"login"]||[t containsString:@"log in"])[b setTitle:@"Activate key" forState:UIControlStateNormal];
+ if([t containsString:@"create"]||[t containsString:@"register"])b.hidden=YES;
+ for(NSNumber *state in @[@(UIControlStateNormal),@(UIControlStateHighlighted),@(UIControlStateSelected),@(UIControlStateDisabled)]){
+  NSString *old=[b titleForState:state.unsignedIntegerValue];NSString *updated=brandText(old);
+  if(old&&![old isEqualToString:updated])[b setTitle:updated forState:state.unsignedIntegerValue];
+ }
+ }
+ for(UIView*c in v.subviews)labels(c);
+}
+static void openWebsite(id self,SEL cmd){
+ [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://v.fembabe.org/"] options:@{} completionHandler:nil];
+}
+static void build(id self,SEL cmd){
+  ((void(*)(id,SEL))original)(self,cmd);
+  // buildAndShow dispatches multiple screen modes. Transform only the login UI.
+  if(integerValue(self,"currentMode")!=0)return;
+ UITextField *email=get(self,"_avs_cfg_emailFld"),*pass=get(self,"_avs_cfg_passFld");
+ if(![email isKindOfClass:UITextField.class]||![pass isKindOfClass:UITextField.class])return;
+ email.placeholder=@"Paste activation key";email.accessibilityLabel=@"Activation key";
+ objc_setAssociatedObject(self,&inputKey,email,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ email.keyboardType=UIKeyboardTypeASCIICapable;email.autocorrectionType=UITextAutocorrectionTypeNo;
+ email.smartDashesType=UITextSmartDashesTypeNo;email.spellCheckingType=UITextSpellCheckingTypeNo;
+ email.autocapitalizationType=UITextAutocapitalizationTypeAllCharacters;
+ pass.hidden=YES;
+  for(const char **p=(const char*[]){"saveCredsCheckbox","loginToggleButton","loginEmailNotice",NULL};*p;p++){UIView*v=get(self,*p);if([v isKindOfClass:UIView.class])v.hidden=YES;}
+ UIButton *bot=get(self,"loginForgotButton");
+ if([bot isKindOfClass:UIButton.class]){bot.hidden=NO;[bot setTitle:@"Open FemBabe bot" forState:UIControlStateNormal];[bot removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];[bot addTarget:self action:sel_registerName("fembabeOpenBot") forControlEvents:UIControlEventTouchUpInside];}
+ UIButton*b=get(self,"accessButton");if([b isKindOfClass:UIButton.class])[b setTitle:@"Activate key" forState:UIControlStateNormal];
+ UIView *parent=pass.superview;
+ if(parent){
+  const NSInteger tag=0x46424558;
+  UILabel *message=(id)[parent viewWithTag:tag];
+  if(!message){message=[[UILabel alloc]initWithFrame:pass.frame];message.tag=tag;message.numberOfLines=0;message.font=[UIFont systemFontOfSize:13 weight:UIFontWeightMedium];message.textAlignment=NSTextAlignmentCenter;message.adjustsFontSizeToFitWidth=YES;message.minimumScaleFactor=0.85;[parent addSubview:message];}
+  message.frame=pass.frame;message.textColor=UIColor.systemOrangeColor;
+  message.text=@"Key expired. Renew in the FemBabe bot,\nthen enter your activation key.";
+  message.accessibilityLabel=@"Activation key expired. Enter a new key to continue.";
+  message.hidden=!keyExpired();
+ }
+ // Do not expose an internal credential alias as a second credential to users.
+ NSString *suffix=@"@activation.invalid";
+ if([email.text hasSuffix:suffix])email.text=[email.text substringToIndex:email.text.length-suffix.length];
+ UIView*top=email;while(top.superview)top=top.superview;labels(top);themeView(top);
+}
+static void expiredLogin(id self){
+ // A periodic validation must not rebuild a visible form while the user types.
+ UIWindow *window=get(self,"window");
+ if(integerValue(self,"currentMode")==0&&[window isKindOfClass:UIWindow.class]&&!window.hidden)return;
+ SEL sel=sel_registerName("showLogin");
+ if([self respondsToSelector:sel])((void(*)(id,SEL))objc_msgSend)(self,sel);
+}
+static void expiredScreen(id self,SEL cmd){
+ if(keyExpired()){expiredLogin(self);return;}
+ ((void(*)(id,SEL))originalExpired)(self,cmd);
+}
+static void walletScreen(id self,SEL cmd){expiredLogin(self);}
+static void currencyScreen(id self,SEL cmd){expiredLogin(self);}
+static void walletBuild(id self,SEL cmd){expiredLogin(self);}
+static void currencyBuild(id self,SEL cmd){expiredLogin(self);}
+static void botOnly(id self,SEL cmd){expiredLogin(self);}
+static void notice(id owner,NSString*message){
+ SEL sel=sel_registerName("showError:");if([owner respondsToSelector:sel])((void(*)(id,SEL,id))objc_msgSend)(owner,sel,message);
+}
+static void login(id self,SEL cmd){
+ if([objc_getAssociatedObject(self,&busyKey) boolValue])return;
+ UITextField *visible=visibleInput(get(self,"window"));
+ UITextField *email=get(self,"_avs_cfg_emailFld"),*password=get(self,"_avs_cfg_passFld");
+ if(!visible||![email isKindOfClass:UITextField.class]||![password isKindOfClass:UITextField.class]){notice(self,@"Reopen the activation overlay and try again.");return;}
+ NSString *raw=[visible.text copy];NSString *suffix=@"@activation.invalid";
+ if([raw hasSuffix:suffix])raw=[raw substringToIndex:raw.length-suffix.length];
+ NSString *key=canonicalKey(raw);
+ if(!wireFormat(key)){notice(self,@"Paste an activation key in XXXX-XXXX-XXXX-XXXX format.");return;}
+ SEL inflight=sel_registerName("authInFlight");
+ if([self respondsToSelector:inflight]&&((BOOL(*)(id,SEL))objc_msgSend)(self,inflight))return;
+ // Preserve the original request builder, device proof, response handler,
+ // session persistence and original camera authorization checks.
+ // The .invalid alias is only an adapter for the original email validation.
+ email.text=[key stringByAppendingString:suffix];password.text=key;
+ objc_setAssociatedObject(self,&busyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ ((void(*)(id,SEL))originalLogin)(self,cmd);
+ objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void install(unsigned attempt){
+ Class c=NSClassFromString(@"AVSPresentationController");
+ Method m=c?class_getInstanceMethod(c,sel_registerName("buildAndShow")):NULL;
+ Method l=c?class_getInstanceMethod(c,sel_registerName("handleLogin")):NULL;
+  if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
+   Method ex=class_getInstanceMethod(c,sel_registerName("_avs_pres_showExp"));
+   Method wallet=class_getInstanceMethod(c,sel_registerName("showWallet"));
+   Method currency=class_getInstanceMethod(c,sel_registerName("showCurrencySelector"));
+   Method wb=class_getInstanceMethod(c,sel_registerName("buildAndShowWallet"));
+   Method cb=class_getInstanceMethod(c,sel_registerName("buildAndShowCurrencySelector"));
+   if(ex)originalExpired=method_setImplementation(ex,(IMP)expiredScreen);
+   if(wallet)method_setImplementation(wallet,(IMP)walletScreen);
+   if(currency)method_setImplementation(currency,(IMP)currencyScreen);
+   if(wb)method_setImplementation(wb,(IMP)walletBuild);
+   if(cb)method_setImplementation(cb,(IMP)currencyBuild);
+   class_addMethod(c,sel_registerName("fembabeOpenBot"),(IMP)openBot,"v@:");
+   for(const char **p=(const char*[]){"openTelegramChannel","handleTelegramJoin",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)openBot);}
+   // Remove entry points that construct payment screens or create payments.
+   for(const char **p=(const char*[]){"walletRechargeTapped","walletResumePayment","showCoinSelectionForAmount:","_pixRechargeAmount:","createCryptoPaymentWithAmount:currency:","showPIXWindowWithCode:amount:","showCryptoWindowWithAddress:cryptoAmount:cryptoCurrency:fiatAmount:paymentId:display:commit:","handlePlanRecharge:","handlePlanPurchase:",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)botOnly);}
+   addThemeHook(c,"showWindow:",YES);
+   Class panel=NSClassFromString(@"AVSPreferencePanel"),overlay=NSClassFromString(@"AVSAccessibilityOverlay");
+   for(Class cls in @[panel?:NSObject.class,overlay?:NSObject.class]){
+    addThemeHook(cls,"show",NO);
+    for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:",NULL};*p;p++)addThemeHook(cls,*p,YES);
+   }
+   addThemeHook(overlay,"_avs_ov_showPnl",NO);addThemeHook(overlay,"showMediaSlotsList",NO);
+   Method walletTapped=panel?class_getInstanceMethod(panel,sel_registerName("walletTapped")):NULL;if(walletTapped)method_setImplementation(walletTapped,(IMP)openBot);
+   Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
+  Method website=class_getInstanceMethod(c,sel_registerName("openWebsite"));
+  if(website&&method_getNumberOfArguments(website)==2)method_setImplementation(website,(IMP)openWebsite);
+  return;}
+ if(attempt<40)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/4),dispatch_get_main_queue(),^{install(attempt+1);});
+}
+__attribute__((constructor))static void init(){dispatch_async(dispatch_get_main_queue(),^{install(0);});}
