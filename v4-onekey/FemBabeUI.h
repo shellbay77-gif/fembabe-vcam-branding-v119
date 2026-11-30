@@ -130,7 +130,7 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.22"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.23"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -305,15 +305,18 @@ static void themeOwnedWindows(id self){
 static void layoutActivationButtons(id owner){
  if(![owner respondsToSelector:sel_registerName("currentMode")]||integerValue(owner,"currentMode")!=0)return;
  UIButton *activate=get(owner,"accessButton"),*bot=get(owner,"loginForgotButton");
+ UITextField *input=objc_getAssociatedObject(owner,&inputKey);
  if(![activate isKindOfClass:UIButton.class]||![bot isKindOfClass:UIButton.class])return;
  for(UIButton *button in @[activate,bot]){
   UIView *parent=button.superview;if(!parent)continue;
   CGFloat width=MIN(200,MAX(0,parent.bounds.size.width-40));
   CGRect frame=button.frame;frame.size=CGSizeMake(width,44);
   frame.origin.x=CGRectGetMidX(parent.bounds)-width/2;
-  if(button==bot&&parent==activate.superview)frame.origin.y=CGRectGetMinY(activate.frame)-56;
+  if(button==activate&&input.superview==parent)frame.origin.y=CGRectGetMaxY(input.frame)+14;
+  if(button==bot)frame.origin.y=CGRectGetMaxY(parent.bounds)-frame.size.height-12;
   button.frame=frame;
   button.configuration=nil;
+  for(NSNumber *state in @[@0,@1,@2,@4]){[button setAttributedTitle:nil forState:state.unsignedIntegerValue];[button setImage:nil forState:state.unsignedIntegerValue];}
   button.contentHorizontalAlignment=UIControlContentHorizontalAlignmentCenter;
   button.contentVerticalAlignment=UIControlContentVerticalAlignmentCenter;
   button.contentEdgeInsets=UIEdgeInsetsZero;button.titleEdgeInsets=UIEdgeInsetsZero;
@@ -324,7 +327,11 @@ static void layoutActivationButtons(id owner){
   button.layer.borderColor=bubbleOutline().CGColor;button.clipsToBounds=YES;
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
   [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+  [button setTitle:button==activate?@"Activate key":@"Open FemBabe bot" forState:UIControlStateNormal];
  }
+ UIView *message=[activate.superview viewWithTag:0x46424558];
+ if(message){CGRect frame=message.frame;frame.origin.x=20;frame.size.width=activate.superview.bounds.size.width-40;
+  frame.origin.y=CGRectGetMaxY(activate.frame)+10;frame.size.height=MAX(32,MIN(54,CGRectGetMinY(bot.frame)-frame.origin.y-8));message.frame=frame;}
 }
 static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
 static void themeObjectArg(id self,SEL cmd,id value){
@@ -433,9 +440,38 @@ static void botOnly(id self,SEL cmd){expiredLogin(self);}
 static void notice(id owner,NSString*message){
  SEL sel=sel_registerName("showError:");if([owner respondsToSelector:sel])((void(*)(id,SEL,id))objc_msgSend)(owner,sel,message);
 }
+static NSString *customerError(NSString *message,NSString *lastError){
+ NSString *prefix=@"FEMBABE: ";
+ if([message hasPrefix:prefix])return [message substringFromIndex:prefix.length];
+ NSString *lower=message.lowercaseString;
+ if([lastError hasPrefix:prefix]&&(!message.length||[lower containsString:@"unknown error"]||[lower containsString:@"authentication failed"]||[lower containsString:@"0xe09"]))return [lastError substringFromIndex:prefix.length];
+ if([lower containsString:@"0xe09"])return @"Invalid activation key. Check the key and try again.";
+ return message;
+}
+typedef struct {Class cls;IMP original;} ErrorMapper;
+static ErrorMapper errorMappers[8];static unsigned errorMapperCount;
+static NSString *readableCustomerError(id self,SEL cmd,NSString *message){
+ NSString *display=customerError(message,nil);if(![display isEqualToString:message])return display;
+ for(Class current=object_getClass(self);current;current=class_getSuperclass(current))for(unsigned i=0;i<errorMapperCount;i++)if(current==errorMappers[i].cls)return ((id(*)(id,SEL,id))errorMappers[i].original)(self,cmd,message);
+ return @"Activation could not be completed. Please try again.";
+}
+static void installErrorMappers(void){
+ unsigned count=0;Class *classes=objc_copyClassList(&count);
+ for(unsigned i=0;i<count&&errorMapperCount<8;i++){
+  Class c=classes[i];if(![NSStringFromClass(c) hasPrefix:@"AVS"])continue;
+  for(unsigned kind=0;kind<2;kind++){
+   Class target=kind?object_getClass(c):c;unsigned n=0;Method *methods=class_copyMethodList(target,&n);
+   for(unsigned j=0;j<n;j++)if(method_getName(methods[j])==sel_registerName("readableErrorMessage:")&&method_getNumberOfArguments(methods[j])==3){
+    if(errorMapperCount<8)errorMappers[errorMapperCount++]=(ErrorMapper){target,method_setImplementation(methods[j],(IMP)readableCustomerError)};break;
+   }free(methods);
+  }
+ }free(classes);
+}
 static IMP originalShowError;
 static void cleanError(id self,SEL cmd,NSString *message){
- ((void(*)(id,SEL,id))originalShowError)(self,cmd,brandText(message));
+ Class c=NSClassFromString(@"AVSServiceConfiguration");NSString *last=get(get(c,"shared"),"_avs_cfg_lastErr");
+ NSString *display=customerError(message,last);
+ ((void(*)(id,SEL,id))originalShowError)(self,cmd,brandText(display));
  themeOwnedWindows(self);
 }
 static void noChannelInvite(id self,SEL cmd){}
@@ -476,6 +512,7 @@ static void install(unsigned attempt){
  Method m=c?class_getInstanceMethod(c,sel_registerName("buildAndShow")):NULL;
  Method l=c?class_getInstanceMethod(c,sel_registerName("handleLogin")):NULL;
    if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
+   installErrorMappers();
    Method error=class_getInstanceMethod(c,sel_registerName("showError:"));if(error)originalShowError=method_setImplementation(error,(IMP)cleanError);
    Method ex=class_getInstanceMethod(c,sel_registerName("_avs_pres_showExp"));
    Method wallet=class_getInstanceMethod(c,sel_registerName("showWallet"));

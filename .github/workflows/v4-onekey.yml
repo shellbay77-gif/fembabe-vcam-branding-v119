@@ -9,7 +9,7 @@ jobs:
       - run: brew install ldid
       - name: Test activation-key JSON on Foundation
         run: |
-          { echo '#import <Foundation/Foundation.h>'; sed -n '/^static BOOL wireFormat/,/^static UITextField \*visibleInput/{ /^static UITextField \*visibleInput/!p; }' v4-onekey/FemBabeUI.h; sed -n '/^static NSString \*brandText/,/^static BOOL paymentText/{ /^static BOOL paymentText/!p; }' v4-onekey/FemBabeUI.h; cat <<'EOF'
+          { echo '#import <Foundation/Foundation.h>'; sed -n '/^static BOOL wireFormat/,/^static UITextField \*visibleInput/{ /^static UITextField \*visibleInput/!p; }' v4-onekey/FemBabeUI.h; sed -n '/^static NSString \*brandText/,/^static BOOL paymentText/{ /^static BOOL paymentText/!p; }' v4-onekey/FemBabeUI.h; sed -n '/^static NSString \*customerError/,/^typedef struct/{ /^typedef struct/!p; }' v4-onekey/FemBabeUI.h; cat <<'EOF'
           int main(void) { @autoreleasepool {
             NSString *expected=@"ABCD-2345-WXYZ-6789";
             unichar zero=0; NSString *nul=[NSString stringWithCharacters:&zero length:1];
@@ -24,6 +24,11 @@ jobs:
               if(![brandText(@"Authentication failed [0xE09]") isEqualToString:@"Authentication failed"])return 5;
               if(![brandText(@"Service unavailable [0xE0R1]") isEqualToString:@"Service unavailable"])return 6;
               if(![brandText(@"FemBabe 👑") isEqualToString:@"FemBabe 🤍"])return 7;
+              NSString *invalid=@"Invalid activation key. Check the key and try again.";
+              if(![customerError(@"Unknown error",[@"FEMBABE: " stringByAppendingString:invalid]) isEqualToString:invalid])return 8;
+              if(![customerError(@"FEMBABE: This key has expired.",nil) isEqualToString:@"This key has expired."])return 9;
+              if(![customerError(@"Connection timed out",@"FEMBABE: Invalid activation key.") isEqualToString:@"Connection timed out"])return 10;
+              if(![customerError(@"Authentication failed [0xE09]",nil) isEqualToString:invalid])return 11;
           } return 0; }
           EOF
           } > "$RUNNER_TEMP/keytest.m"
