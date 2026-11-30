@@ -58,7 +58,18 @@ static void avatarButton(UIButton *button){
  view.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
  view.clipsToBounds=YES;view.layer.cornerRadius=side/2;
  view.layer.borderColor=bubbleOutline().CGColor;view.layer.borderWidth=1;
- button.backgroundColor=purpleSurface();button.tintColor=purple();
+  button.backgroundColor=purple();button.tintColor=purple();
+  // A native button background layer can cover backgroundColor. Paint the
+  // exposed annulus explicitly immediately underneath the avatar instead.
+  CAShapeLayer *ring=nil;
+  for(CALayer *layer in button.layer.sublayers)if([layer.name isEqualToString:@"FemBabeAvatarRing"]&&[layer isKindOfClass:CAShapeLayer.class]){ring=(id)layer;break;}
+  if(!ring){ring=[CAShapeLayer layer];ring.name=@"FemBabeAvatarRing";[button.layer addSublayer:ring];}
+  [CATransaction begin];[CATransaction setDisableActions:YES];
+  ring.frame=button.bounds;
+  CGRect outer=CGRectInset(button.bounds,1.25,1.25);
+  ring.path=[UIBezierPath bezierPathWithOvalInRect:outer].CGPath;ring.fillColor=purple().CGColor;
+  [button.layer insertSublayer:ring below:view.layer];
+  [CATransaction commit];
  button.layer.cornerRadius=MIN(button.bounds.size.width,button.bounds.size.height)/2;
  button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1.25;
  button.clipsToBounds=YES;
@@ -114,7 +125,7 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.19"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.20"];
  return text;
 }
 static BOOL paymentText(NSString *text){
