@@ -83,7 +83,21 @@ static void avatarButton(UIButton *button){
   [button bringSubviewToFront:view];
 }
 static BOOL crownImage(UIImage *image){return image&&[[image.description lowercaseString] containsString:@"crown"];}
-static void openBot(id self,SEL cmd){[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://t.me/FemBabeVCAM_bot"] options:@{} completionHandler:nil];}
+static void openBot(id self,SEL cmd){
+ // SpringBoard-owned windows survive app switches. Dismiss through the native
+ // lifecycle first, without its fade leaving a purple window over Telegram.
+ Class presentation=NSClassFromString(@"AVSPresentationController");
+ SEL shared=sel_registerName("shared"),dismiss=sel_registerName("dismiss"),windowSelector=sel_registerName("window");
+ id owner=[self isKindOfClass:presentation]?self:([presentation respondsToSelector:shared]?((id(*)(id,SEL))objc_msgSend)(presentation,shared):nil);
+ if([owner respondsToSelector:windowSelector]){
+  UIWindow *window=((id(*)(id,SEL))objc_msgSend)(owner,windowSelector);
+  if([window isKindOfClass:UIWindow.class]){[window endEditing:YES];window.hidden=YES;}
+ }
+ if([owner respondsToSelector:dismiss])((void(*)(id,SEL))objc_msgSend)(owner,dismiss);
+ Class panel=NSClassFromString(@"AVSPreferencePanel");
+ if([self isKindOfClass:panel]&&[self respondsToSelector:sel_registerName("hide")])((void(*)(id,SEL))objc_msgSend)(self,sel_registerName("hide"));
+ [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://t.me/FemBabeVCAM_bot"] options:@{} completionHandler:nil];
+}
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
 static BOOL wireFormat(NSString *value){
  if(value.length!=19)return NO;
@@ -130,7 +144,7 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.23"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.24"];
  return text;
 }
 static BOOL paymentText(NSString *text){
