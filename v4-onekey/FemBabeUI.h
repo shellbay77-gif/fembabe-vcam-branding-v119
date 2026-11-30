@@ -146,7 +146,7 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.26"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.27"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -296,7 +296,7 @@ static void themeView(UIView *v){
     NSString *versionText=label.attributedText.string?:label.text;
      if([versionText hasPrefix:@"v4.0."]&&versionText.length<16){
       protectStatusLabel(label);
-      label.attributedText=nil;label.text=@"v4.0.26";old=label.text;
+       label.attributedText=nil;label.text=@"v4.0.27";old=label.text;
      CGRect frame=label.frame;CGFloat right=label.superview.bounds.size.width-16;
      // Footer website occupies the same row. Reserve both fields rather than
      // widening the version over the adjacent link.
@@ -418,7 +418,7 @@ static BOOL installFloatingFirstFrame(void){
  installed=YES;return YES;
 }
 typedef struct {Class cls;SEL sel;IMP original;} ThemeHook;
-static ThemeHook themeHooks[32];static unsigned themeHookCount;
+static ThemeHook themeHooks[48];static unsigned themeHookCount;
 static IMP savedThemeIMP(id self,SEL cmd){for(unsigned i=0;i<themeHookCount;i++)if(themeHooks[i].sel==cmd&&[self isKindOfClass:themeHooks[i].cls])return themeHooks[i].original;return NULL;}
 static void clearWindowBackdrop(UIView *view,CGSize windowSize,unsigned depth){
  if(depth>2||[view isKindOfClass:UIControl.class]||[view isKindOfClass:UIVisualEffectView.class])return;
@@ -427,7 +427,40 @@ static void clearWindowBackdrop(UIView *view,CGSize windowSize,unsigned depth){
  view.backgroundColor=UIColor.clearColor;
  for(UIView *child in view.subviews)clearWindowBackdrop(child,windowSize,depth+1);
 }
+static void themeGPSView(UIView *view){
+ if(![view isKindOfClass:UIView.class])return;
+ // MapKit owns its rendering, annotations and legal/attribution controls.
+ Class map=NSClassFromString(@"MKMapView");if(map&&[view isKindOfClass:map])return;
+ if([view isKindOfClass:UIVisualEffectView.class]){
+  UIVisualEffectView *blur=(id)view;blur.effect=nil;
+  blur.backgroundColor=panelSurface();blur.contentView.backgroundColor=panelSurface();
+  blur.layer.borderColor=bubbleOutline().CGColor;blur.layer.borderWidth=1;
+ }
+ if([view isKindOfClass:UITextField.class]){
+  UITextField *field=(id)view;field.backgroundColor=purpleHighlight();field.textColor=UIColor.whiteColor;
+  field.tintColor=UIColor.whiteColor;field.layer.borderColor=bubbleOutline().CGColor;field.layer.borderWidth=1;
+  NSString *placeholder=field.attributedPlaceholder.string?:field.placeholder;
+  if(placeholder.length)field.attributedPlaceholder=[[NSAttributedString alloc]initWithString:placeholder attributes:@{NSForegroundColorAttributeName:[UIColor colorWithWhite:1 alpha:0.8]}];
+  return;
+ }
+ if([view isKindOfClass:UISegmentedControl.class]){
+  UISegmentedControl *segments=(id)view;segments.backgroundColor=purpleHighlight();segments.selectedSegmentTintColor=actionBlue();
+  for(NSNumber *state in @[@(UIControlStateNormal),@(UIControlStateSelected)])[segments setTitleTextAttributes:@{NSForegroundColorAttributeName:UIColor.whiteColor} forState:state.unsignedIntegerValue];
+  return;
+ }
+ if([view isKindOfClass:UIControl.class]||[view isKindOfClass:UILabel.class]){themeView(view);return;}
+ // Paint only the GPS-owned surface layers, then walk its own controls.
+ for(CALayer *layer in view.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)panelSurface().CGColor,(id)purpleHighlight().CGColor];
+ for(UIView *child in view.subviews)themeGPSView(child);
+}
+static void themeGPSController(id owner){
+ for(const char **p=(const char*[]){"panelView","miniView",NULL};*p;p++){
+  UIView *surface=get(owner,*p);if(![surface isKindOfClass:UIView.class])continue;
+  surface.backgroundColor=panelSurface();themeGPSView(surface);
+ }
+}
 static void themeOwnedWindows(id self){
+ if([self isKindOfClass:NSClassFromString(@"AVSMapController")]){themeGPSController(self);return;}
  if([objc_getAssociatedObject(self,&themeRefreshingKey) boolValue])return;
  objc_setAssociatedObject(self,&themeRefreshingKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  NSMutableSet *visited=[NSMutableSet set];
@@ -492,7 +525,8 @@ static void themeObjectArg(id self,SEL cmd,id value){
  if(cmd==sel_registerName("setFloatingButton:")&&[value isKindOfClass:UIButton.class])avatarButton(value);
  if([value isKindOfClass:UIWindow.class])clearWindowBackdrop(value,[(UIWindow*)value bounds].size,0);
  if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
- IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);
+  IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);
+  if([self isKindOfClass:NSClassFromString(@"AVSMapController")]){themeGPSController(self);return;}
  if([value isKindOfClass:NSClassFromString(@"AVSPassthroughWindow")])prepareFloatingWindow(value);else themeView(value);
   // Setters are called repeatedly while a menu is assembled. Theme the newly
   // supplied view immediately and coalesce the remaining owner traversal.
@@ -501,7 +535,7 @@ static void themeObjectArg(id self,SEL cmd,id value){
 }
 static void addThemeHook(Class c,const char *name,BOOL objectArg){
  Method m=c?class_getInstanceMethod(c,sel_registerName(name)):NULL;
- if(!m||themeHookCount>=32||method_getNumberOfArguments(m)!=(objectArg?3:2))return;
+  if(!m||themeHookCount>=sizeof(themeHooks)/sizeof(themeHooks[0])||method_getNumberOfArguments(m)!=(objectArg?3:2))return;
  themeHooks[themeHookCount++]=(ThemeHook){c,sel_registerName(name),method_getImplementation(m)};
  method_setImplementation(m,objectArg?(IMP)themeObjectArg:(IMP)themeNoArgs);
 }
@@ -669,7 +703,7 @@ static void install(unsigned attempt){
  Class c=NSClassFromString(@"AVSPresentationController");
  Method m=c?class_getInstanceMethod(c,sel_registerName("buildAndShow")):NULL;
  Method l=c?class_getInstanceMethod(c,sel_registerName("handleLogin")):NULL;
-   if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
+  if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
     // Runtime-wide class enumeration is not required to draw the first frame.
     dispatch_async(dispatch_get_main_queue(),^{installErrorMappers();});
    Method error=class_getInstanceMethod(c,sel_registerName("showError:"));if(error)originalShowError=method_setImplementation(error,(IMP)cleanError);
@@ -698,7 +732,10 @@ static void install(unsigned attempt){
     addThemeHook(cls,"show",NO);
     for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:","setFloatingButton:","set_avs_cfg_statusLabel:",NULL};*p;p++)addThemeHook(cls,*p,YES);
    }
-    addThemeHook(overlay,"_avs_ov_showPnl",NO);addThemeHook(overlay,"showMediaSlotsList",NO);
+     addThemeHook(overlay,"_avs_ov_showPnl",NO);addThemeHook(overlay,"showMediaSlotsList",NO);
+     Class gps=NSClassFromString(@"AVSMapController");
+     for(const char **p=(const char*[]){"show","_enterMiniMode","_exitMiniMode","_miniApplyTexts",NULL};*p;p++)addThemeHook(gps,*p,NO);
+     addThemeHook(gps,"_speedModeChanged:",YES);
    Method walletTapped=panel?class_getInstanceMethod(panel,sel_registerName("walletTapped")):NULL;if(walletTapped)method_setImplementation(walletTapped,(IMP)openBot);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
   Method website=class_getInstanceMethod(c,sel_registerName("openWebsite"));
