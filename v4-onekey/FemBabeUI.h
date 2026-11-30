@@ -146,7 +146,7 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.25"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.26"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -206,6 +206,72 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
  button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1;
  for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)fill.CGColor,(id)fill.CGColor];
 }
+// Native state updates repaint controls without calling the menu's show method.
+// Intercept only individual FemBabe buttons, leaving actions and UIKit intact.
+static char persistentClassKey,persistentFillKey,persistentBusyKey,persistentFillEnabledKey;
+static Class persistentBase(id button){return objc_getAssociatedObject(button,&persistentClassKey);}
+static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
+ if(![objc_getAssociatedObject(self,&persistentFillEnabledKey) boolValue]){
+  ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,color);return;
+ }
+ UIColor *fill=objc_getAssociatedObject(self,&persistentFillKey)?:neutralButton();
+ if(![objc_getAssociatedObject(self,&persistentBusyKey) boolValue]){
+  CGFloat r=0,g=0,b=0,a=0;
+  if([color getRed:&r green:&g blue:&b alpha:&a]){
+   BOOL neutral=fabs(r-g)<0.12&&fabs(g-b)<0.12;
+   if(neutral)fill=neutralButton();
+   else if(r>g*1.4&&r>b*1.25)fill=resetButton();
+   else if(b>r*1.3&&b>g*1.15)fill=actionBlue();
+  }
+  objc_setAssociatedObject(self,&persistentFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ }
+ ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,fill);
+}
+static void persistentTitle(id self,SEL cmd,NSString *title,UIControlState state){
+ ((void(*)(id,SEL,id,UIControlState))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,brandText(title),state);
+}
+static void persistentTitleColor(id self,SEL cmd,UIColor *color,UIControlState state){
+ UIColor *readable=state&UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor;
+ ((void(*)(id,SEL,id,UIControlState))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,readable,state);
+}
+static void persistentTint(id self,SEL cmd,UIColor *color){
+ ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,UIColor.whiteColor);
+}
+static void persistentAttributedTitle(id self,SEL cmd,NSAttributedString *title,UIControlState state){
+ NSMutableAttributedString *clean=[title mutableCopy];
+ if(clean){NSString *text=brandText(clean.string);if(![text isEqualToString:clean.string])[clean replaceCharactersInRange:NSMakeRange(0,clean.length) withString:text];
+  [clean addAttribute:NSForegroundColorAttributeName value:(state&UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor) range:NSMakeRange(0,clean.length)];}
+ ((void(*)(id,SEL,id,UIControlState))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,clean,state);
+}
+static void persistentLayout(UIButton *self,SEL cmd){
+ ((void(*)(id,SEL))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd);
+ if(![objc_getAssociatedObject(self,&persistentFillEnabledKey) boolValue])return;
+ UIColor *fill=objc_getAssociatedObject(self,&persistentFillKey)?:neutralButton();
+ // Do not mutate titles/backgrounds from layoutSubviews: that would schedule
+ // another layout indefinitely. Native state changes already pass the setters.
+ [CATransaction begin];[CATransaction setDisableActions:YES];
+ for(CALayer *layer in self.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){
+  NSArray *colors=@[(id)fill.CGColor,(id)fill.CGColor];
+  if(![((CAGradientLayer*)layer).colors isEqualToArray:colors])((CAGradientLayer*)layer).colors=colors;
+ }
+ [CATransaction commit];
+}
+static void protectButtonUpdates(UIButton *button,BOOL fill){
+ if(objc_getAssociatedObject(button,&persistentClassKey))return;
+ Class base=object_getClass(button);
+ NSString *name=[@"FemBabeReadable_" stringByAppendingString:NSStringFromClass(base)];Class c=NSClassFromString(name);
+ if(!c){c=objc_allocateClassPair(base,name.UTF8String,0);if(!c)return;
+  for(NSString *name in @[@"setBackgroundColor:",@"layoutSubviews",@"setTitle:forState:",@"setAttributedTitle:forState:",@"setTitleColor:forState:",@"setTintColor:"]){
+   SEL sel=NSSelectorFromString(name);Method m=class_getInstanceMethod(base,sel);
+   IMP imp=[name isEqualToString:@"setBackgroundColor:"]?(IMP)persistentBackground:[name isEqualToString:@"layoutSubviews"]?(IMP)persistentLayout:[name isEqualToString:@"setTitle:forState:"]?(IMP)persistentTitle:[name isEqualToString:@"setTitleColor:forState:"]?(IMP)persistentTitleColor:[name isEqualToString:@"setTintColor:"]?(IMP)persistentTint:(IMP)persistentAttributedTitle;
+   if(m)class_addMethod(c,sel,imp,method_getTypeEncoding(m));
+  }objc_registerClassPair(c);
+ }
+ objc_setAssociatedObject(button,&persistentClassKey,base,OBJC_ASSOCIATION_ASSIGN);
+ objc_setAssociatedObject(button,&persistentFillEnabledKey,@(fill),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ objc_setAssociatedObject(button,&persistentFillKey,button.backgroundColor?:neutralButton(),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ object_setClass(button,c);
+}
 static void themeView(UIView *v){
  if(![v isKindOfClass:UIView.class])return;
  if([v isKindOfClass:UISwitch.class]){
@@ -228,8 +294,9 @@ static void themeView(UIView *v){
     UILabel *label=(id)v;NSString *old=label.text;
     if([old.lowercaseString hasPrefix:@"remaining:"])protectStatusLabel(label);
     NSString *versionText=label.attributedText.string?:label.text;
-    if([versionText hasPrefix:@"v4.0."]&&versionText.length<16){
-     label.attributedText=nil;label.text=@"v4.0.25";old=label.text;
+     if([versionText hasPrefix:@"v4.0."]&&versionText.length<16){
+      protectStatusLabel(label);
+      label.attributedText=nil;label.text=@"v4.0.26";old=label.text;
      CGRect frame=label.frame;CGFloat right=label.superview.bounds.size.width-16;
      // Footer website occupies the same row. Reserve both fields rather than
      // widening the version over the adjacent link.
@@ -288,8 +355,18 @@ static void themeView(UIView *v){
      if([b viewWithTag:0x46424156]){avatarButton(b);return;}
      CGFloat red=0,green=0,blue=0,alpha=0;
      BOOL swatch=w<=30&&h<=30&&[b.backgroundColor getRed:&red green:&green blue:&blue alpha:&alpha]&&alpha>=0.99&&(green>0.8||blue>0.8)&&red<0.15;
-     if(w>=28&&h>=27&&!swatch)applyButtonFill(b,buttonRoleFill(b));
-     else b.tintColor=UIColor.whiteColor;
+      if(w>=28&&h>=27&&!swatch){
+       UIColor *fill=objc_getAssociatedObject(b,&persistentFillKey)?:buttonRoleFill(b);
+       objc_setAssociatedObject(b,&persistentBusyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+       applyButtonFill(b,fill);protectButtonUpdates(b,YES);
+       objc_setAssociatedObject(b,&persistentBusyKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      }
+      else b.tintColor=UIColor.whiteColor;
+      if([[b titleForState:UIControlStateNormal] containsString:@"v.fembabe.org"]){
+       // The footer link is text-only: protect its text without changing its fill.
+       for(NSNumber *state in @[@0,@1,@2,@4]){NSString *text=[b titleForState:state.unsignedIntegerValue];if(text)[b setTitle:brandText(text) forState:state.unsignedIntegerValue];}
+       protectButtonUpdates(b,NO);
+      }
      if(crownImage([b imageForState:UIControlStateNormal]))[b setImage:headerHeart() forState:UIControlStateNormal];
   }
   if([v isKindOfClass:UIImageView.class]&&v.tag!=0x46424156){UIImageView *image=(id)v;if(crownImage(image.image)){
