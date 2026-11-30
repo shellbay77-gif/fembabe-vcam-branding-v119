@@ -8,15 +8,16 @@ static IMP originalExpired;
 static char busyKey, inputKey;
 // Bright violet palette sampled visually from the user's FemBabe icon reference.
 static UIColor *purple(void){return [UIColor colorWithRed:139.0/255 green:76.0/255 blue:246.0/255 alpha:1];}
-static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green:70.0/255 blue:232.0/255 alpha:0.98];}
+static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green:70.0/255 blue:232.0/255 alpha:1];}
 static UIColor *purpleHighlight(void){return [UIColor colorWithRed:160.0/255 green:99.0/255 blue:255.0/255 alpha:1];}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
 static UIImage *avatarImage(void){
- static UIImage *image;static dispatch_once_t once;
- dispatch_once(&once,^{Dl_info info;if(dladdr((const void *)&avatarImage,&info)&&info.dli_fname){
+ static UIImage *image;
+ // A failed early lookup must not permanently cache a missing avatar.
+ if(!image){Dl_info info;if(dladdr((const void *)&avatarImage,&info)&&info.dli_fname){
   NSString *directory=[@(info.dli_fname) stringByDeletingLastPathComponent];
   image=[[UIImage imageWithContentsOfFile:[directory stringByAppendingPathComponent:@"FemBabeAvatar.png"]] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
- }});return image;
+ }}return image;
 }
 static UIImage *sizedAvatar(CGFloat side){
  UIImage *source=avatarImage();if(!source)return nil;
@@ -49,7 +50,7 @@ static void avatarButton(UIButton *button){
  UIView *view=[button viewWithTag:tag];
  if(view&&![view isKindOfClass:FemBabeAvatarView.class]){[view removeFromSuperview];view=nil;}
  CGFloat side=MIN(button.bounds.size.width,button.bounds.size.height)-6;
- if(side<8)return;
+  if(side<8)return;
  side=MIN(64,side);
  if(!view){view=[[FemBabeAvatarView alloc]initWithFrame:CGRectMake(3,3,side,side)];view.tag=tag;view.userInteractionEnabled=NO;
   view.layer.contents=(id)sizedAvatar(side).CGImage;view.layer.contentsGravity=kCAGravityResizeAspectFill;
@@ -75,7 +76,7 @@ static void avatarButton(UIButton *button){
  button.clipsToBounds=YES;
  for(NSNumber *state in @[@0,@1,@2,@4,@5]){[button setImage:nil forState:state.unsignedIntegerValue];[button setBackgroundImage:nil forState:state.unsignedIntegerValue];}
  button.imageView.hidden=YES;
- [button bringSubviewToFront:view];
+  [button bringSubviewToFront:view];
 }
 static BOOL crownImage(UIImage *image){return image&&[[image.description lowercaseString] containsString:@"crown"];}
 static void openBot(id self,SEL cmd){[[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://t.me/FemBabeVCAM_bot"] options:@{} completionHandler:nil];}
@@ -125,7 +126,7 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.20"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.21"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -134,29 +135,41 @@ static BOOL paymentText(NSString *text){
  return NO;
 }
 static void themeLayers(CALayer *layer,unsigned depth){
- if(depth>5)return;
+ // Only decorate the view's own gradient, never UIKit's control internals.
+ if(depth>1)return;
  if(layer.borderWidth>0)layer.borderColor=bubbleOutline().CGColor;
  if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)purpleHighlight().CGColor,(id)purpleSurface().CGColor];
  for(CALayer *child in layer.sublayers)themeLayers(child,depth+1);
 }
 static void themeView(UIView *v){
  if(![v isKindOfClass:UIView.class])return;
+ if([v isKindOfClass:UISwitch.class]){
+  UISwitch *control=(id)v;control.onTintColor=[UIColor colorWithRed:0.16 green:0.78 blue:0.35 alpha:1];
+  control.thumbTintColor=UIColor.whiteColor;control.tintColor=[UIColor colorWithWhite:0.78 alpha:1];
+  control.backgroundColor=UIColor.clearColor;return;
+ }
+ if([v isKindOfClass:FemBabeAvatarView.class])return;
  v.tintColor=purple();
- CGFloat red,green,blue,alpha;
-  if(v.backgroundColor&&[v.backgroundColor getRed:&red green:&green blue:&blue alpha:&alpha]&&alpha>0.15&&!([v isKindOfClass:UIWindow.class])){
-   BOOL neutral=fabs(red-green)<0.06&&fabs(green-blue)<0.06&&red<0.65;
-   BOOL darkPurple=blue>green&&red>green&&red<0.55&&green<0.30;
-   if(neutral||darkPurple)v.backgroundColor=purpleSurface();
-  }
- themeLayers(v.layer,0);
- if([v isKindOfClass:UIVisualEffectView.class]){
-  UIVisualEffectView *blur=(id)v;
-   blur.contentView.backgroundColor=purpleSurface();
+ BOOL panel=v.layer.cornerRadius>=20&&v.bounds.size.width>=180&&v.bounds.size.height>=100&&![v isKindOfClass:UIControl.class];
+ if(panel){v.backgroundColor=purpleSurface();v.alpha=1;v.layer.opacity=1;v.opaque=YES;v.clipsToBounds=YES;themeLayers(v.layer,0);}
+ if(panel&&[v isKindOfClass:UIVisualEffectView.class]){
+   UIVisualEffectView *blur=(id)v;
+   blur.effect=nil;
+    blur.contentView.backgroundColor=purpleSurface();
    blur.layer.borderColor=bubbleOutline().CGColor;
   blur.layer.borderWidth=1;
  }
  if([v isKindOfClass:UILabel.class]){
-  UILabel *label=(id)v;NSString *old=label.text;
+   UILabel *label=(id)v;NSString *old=label.text;
+   // The branded title uses a separate attributed/symbol rendering path in
+   // some native screens. Replace the complete title rather than searching
+   // only for an emoji crown in its text.
+   NSString *title=[(label.attributedText.string?:old) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+   if([title.lowercaseString hasPrefix:@"fembabe"]&&title.length<36&&CGRectGetMinY(label.frame)<50){
+    label.attributedText=nil;label.text=@"FemBabe 📷 🤍";
+    for(UIView *child in label.subviews)if([child isKindOfClass:UIImageView.class])child.hidden=YES;
+    old=label.text;
+   }
    if(old){NSString *updated=brandText(old);if(![old isEqualToString:updated])label.text=updated;
    if(paymentText(updated))label.hidden=YES;}
   if(label.attributedText.length){
@@ -176,16 +189,21 @@ static void themeView(UIView *v){
   if([v isKindOfClass:UIImageView.class]&&v.tag!=0x46424156){UIImageView *image=(id)v;if(crownImage(image.image)){
    image.image=headerHeart();image.contentMode=UIViewContentModeScaleAspectFit;image.clipsToBounds=YES;
  }}
- if([v isKindOfClass:UISwitch.class])((UISwitch*)v).onTintColor=purple();
  if([v isKindOfClass:UISlider.class])((UISlider*)v).minimumTrackTintColor=purple();
+ // Stop at leaf controls. Their private background/track views are not panels.
+ if([v isKindOfClass:UIButton.class]||[v isKindOfClass:UITextField.class]||[v isKindOfClass:UISlider.class])return;
  for(UIView *child in v.subviews)themeView(child);
 }
 // The floating window must be branded before UIKit can expose its first frame.
 // Own-class overrides avoid changing UIKit behavior for other apps/windows.
 static IMP floatingSetHidden,floatingMakeVisible,floatingAddSubview;
+static void prepareFloatingChildren(UIView *view){
+ if([view isKindOfClass:UIButton.class]){avatarButton((id)view);return;}
+ for(UIView *child in view.subviews)prepareFloatingChildren(child);
+}
 static void prepareFloatingWindow(UIWindow *window){
  [CATransaction begin];[CATransaction setDisableActions:YES];
- themeView(window);
+ prepareFloatingChildren(window);
  [CATransaction commit];
 }
 static void floatingHidden(UIWindow *self,SEL cmd,BOOL hidden){
@@ -198,8 +216,7 @@ static void floatingVisible(UIWindow *self,SEL cmd){
 }
 static void floatingSubview(UIWindow *self,SEL cmd,UIView *view){
  // Decorate before attaching the button to a possibly already-visible window.
- if([view isKindOfClass:UIButton.class])avatarButton((UIButton*)view);
- themeView(view);
+ prepareFloatingChildren(view);
  ((void(*)(id,SEL,id))floatingAddSubview)(self,cmd,view);
 }
 static BOOL installFloatingFirstFrame(void){
@@ -220,8 +237,19 @@ static BOOL installFloatingFirstFrame(void){
 typedef struct {Class cls;SEL sel;IMP original;} ThemeHook;
 static ThemeHook themeHooks[32];static unsigned themeHookCount;
 static IMP savedThemeIMP(id self,SEL cmd){for(unsigned i=0;i<themeHookCount;i++)if(themeHooks[i].sel==cmd&&[self isKindOfClass:themeHooks[i].cls])return themeHooks[i].original;return NULL;}
+static void clearWindowBackdrop(UIView *view,CGSize windowSize,unsigned depth){
+ if(depth>2||[view isKindOfClass:UIControl.class]||[view isKindOfClass:UIVisualEffectView.class])return;
+ BOOL fullSize=view.bounds.size.width>=windowSize.width-2&&view.bounds.size.height>=windowSize.height-2&&view.layer.cornerRadius<10;
+ if(!fullSize)return;
+ view.backgroundColor=UIColor.clearColor;
+ for(UIView *child in view.subviews)clearWindowBackdrop(child,windowSize,depth+1);
+}
 static void themeOwnedWindows(id self){
- for(const char **p=(const char*[]){"window","menuWindow","panelWindow","buttonWindow","mediaListWindow","alertHostWindow",NULL};*p;p++)themeView(get(self,*p));
+ for(const char **p=(const char*[]){"window","menuWindow","panelWindow","buttonWindow","mediaListWindow","alertHostWindow",NULL};*p;p++){
+  UIWindow *window=get(self,*p);if(![window isKindOfClass:UIWindow.class])continue;
+  if([window isKindOfClass:NSClassFromString(@"AVSPassthroughWindow")]){prepareFloatingWindow(window);continue;}
+  clearWindowBackdrop(window,window.bounds.size,0);themeView(window);
+ }
  for(const char **p=(const char*[]){"blurView","panelBlur",NULL};*p;p++)themeView(get(self,*p));
  UIView *wallet=get(self,"walletButton");if([wallet isKindOfClass:UIView.class])wallet.hidden=YES;
   UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
@@ -253,8 +281,11 @@ static void layoutActivationButtons(id owner){
 static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
 static void themeObjectArg(id self,SEL cmd,id value){
  if(cmd==sel_registerName("setFloatingButton:")&&[value isKindOfClass:UIButton.class])avatarButton(value);
+ if([value isKindOfClass:UIWindow.class])clearWindowBackdrop(value,[(UIWindow*)value bounds].size,0);
  if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
- IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);themeView(value);themeOwnedWindows(self);
+ IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);
+ if([value isKindOfClass:NSClassFromString(@"AVSPassthroughWindow")])prepareFloatingWindow(value);else themeView(value);
+ themeOwnedWindows(self);
  if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
 }
 static void addThemeHook(Class c,const char *name,BOOL objectArg){
@@ -422,7 +453,7 @@ static void install(unsigned attempt){
     addThemeHook(cls,"show",NO);
     for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:","setFloatingButton:",NULL};*p;p++)addThemeHook(cls,*p,YES);
    }
-   addThemeHook(overlay,"_avs_ov_showPnl",NO);addThemeHook(overlay,"showMediaSlotsList",NO);
+    addThemeHook(overlay,"_avs_ov_showPnl",NO);addThemeHook(overlay,"showMediaSlotsList",NO);
    Method walletTapped=panel?class_getInstanceMethod(panel,sel_registerName("walletTapped")):NULL;if(walletTapped)method_setImplementation(walletTapped,(IMP)openBot);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
   Method website=class_getInstanceMethod(c,sel_registerName("openWebsite"));
