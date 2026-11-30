@@ -9,7 +9,11 @@ static char busyKey, inputKey;
 // Bright violet palette sampled visually from the user's FemBabe icon reference.
 static UIColor *purple(void){return [UIColor colorWithRed:139.0/255 green:76.0/255 blue:246.0/255 alpha:1];}
 static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green:70.0/255 blue:232.0/255 alpha:1];}
-static UIColor *purpleHighlight(void){return [UIColor colorWithRed:160.0/255 green:99.0/255 blue:255.0/255 alpha:1];}
+static UIColor *purpleHighlight(void){return [UIColor colorWithRed:127.0/255 green:66.0/255 blue:219.0/255 alpha:1];}
+static UIColor *panelSurface(void){return [UIColor colorWithRed:112.0/255 green:54.0/255 blue:201.0/255 alpha:1];}
+static UIColor *actionBlue(void){return [UIColor colorWithRed:34.0/255 green:83.0/255 blue:142.0/255 alpha:1];}
+static UIColor *neutralButton(void){return [UIColor colorWithRed:65.0/255 green:66.0/255 blue:77.0/255 alpha:1];}
+static UIColor *resetButton(void){return [UIColor colorWithRed:122.0/255 green:53.0/255 blue:61.0/255 alpha:1];}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
 static UIImage *avatarImage(void){
  static UIImage *image;
@@ -126,7 +130,7 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.21"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.22"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -138,8 +142,35 @@ static void themeLayers(CALayer *layer,unsigned depth){
  // Only decorate the view's own gradient, never UIKit's control internals.
  if(depth>1)return;
  if(layer.borderWidth>0)layer.borderColor=bubbleOutline().CGColor;
- if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)purpleHighlight().CGColor,(id)purpleSurface().CGColor];
+ if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)purpleHighlight().CGColor,(id)panelSurface().CGColor];
  for(CALayer *child in layer.sublayers)themeLayers(child,depth+1);
+}
+static char buttonFillKey;
+static UIColor *buttonRoleFill(UIButton *button){
+ UIColor *saved=objc_getAssociatedObject(button,&buttonFillKey);if(saved)return saved;
+ UIColor *fill=neutralButton();CGFloat r=0,g=0,b=0,a=0;
+ if([button.backgroundColor getRed:&r green:&g blue:&b alpha:&a]){
+  if(r>g*1.4&&r>b*1.25)fill=resetButton();
+  else if(b>r*1.3&&b>g*1.15)fill=actionBlue();
+ }
+ for(id target in button.allTargets)for(NSString *action in [button actionsForTarget:target forControlEvent:UIControlEventTouchUpInside]){
+  NSString *s=action.lowercaseString;
+  if([s containsString:@"reset"]||[s containsString:@"stopvideo"]){fill=resetButton();break;}
+  if([s containsString:@"zoom"]||[s containsString:@"pan"]||[s containsString:@"rotate"]||[s containsString:@"playvideo"]||[s containsString:@"connect"]||[s containsString:@"gallery"])fill=actionBlue();
+ }
+ objc_setAssociatedObject(button,&buttonFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);return fill;
+}
+static void applyButtonFill(UIButton *button,UIColor *fill){
+ button.backgroundColor=fill;button.tintColor=UIColor.whiteColor;
+ [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+ [button setTitleColor:[UIColor colorWithWhite:0.78 alpha:1] forState:UIControlStateDisabled];
+ for(NSNumber *state in @[@0,@1,@2,@4]){NSAttributedString *title=[button attributedTitleForState:state.unsignedIntegerValue];if(title.length){
+  NSMutableAttributedString *readable=[title mutableCopy];
+  [readable addAttribute:NSForegroundColorAttributeName value:(state.unsignedIntegerValue==UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor) range:NSMakeRange(0,readable.length)];
+  [button setAttributedTitle:readable forState:state.unsignedIntegerValue];
+ }}
+ button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1;
+ for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)fill.CGColor,(id)fill.CGColor];
 }
 static void themeView(UIView *v){
  if(![v isKindOfClass:UIView.class])return;
@@ -149,13 +180,13 @@ static void themeView(UIView *v){
   control.backgroundColor=UIColor.clearColor;return;
  }
  if([v isKindOfClass:FemBabeAvatarView.class])return;
- v.tintColor=purple();
+ v.tintColor=bubbleOutline();
  BOOL panel=v.layer.cornerRadius>=20&&v.bounds.size.width>=180&&v.bounds.size.height>=100&&![v isKindOfClass:UIControl.class];
- if(panel){v.backgroundColor=purpleSurface();v.alpha=1;v.layer.opacity=1;v.opaque=YES;v.clipsToBounds=YES;themeLayers(v.layer,0);}
+ if(panel){v.backgroundColor=panelSurface();v.alpha=1;v.layer.opacity=1;v.opaque=YES;v.clipsToBounds=YES;themeLayers(v.layer,0);}
  if(panel&&[v isKindOfClass:UIVisualEffectView.class]){
    UIVisualEffectView *blur=(id)v;
    blur.effect=nil;
-    blur.contentView.backgroundColor=purpleSurface();
+     blur.contentView.backgroundColor=panelSurface();
    blur.layer.borderColor=bubbleOutline().CGColor;
   blur.layer.borderWidth=1;
  }
@@ -172,19 +203,36 @@ static void themeView(UIView *v){
    }
    if(old){NSString *updated=brandText(old);if(![old isEqualToString:updated])label.text=updated;
    if(paymentText(updated))label.hidden=YES;}
-  if(label.attributedText.length){
-   NSMutableAttributedString *a=[label.attributedText mutableCopy];
-   NSString *updated=brandText(a.string);
-   if(![updated isEqualToString:a.string]){[a replaceCharactersInRange:NSMakeRange(0,a.length) withString:updated];label.attributedText=a;}
-  }
+   if(label.attributedText.length){
+    NSMutableAttributedString *a=[label.attributedText mutableCopy];
+    NSString *updated=brandText(a.string);
+    if(![updated isEqualToString:a.string]){[a replaceCharactersInRange:NSMakeRange(0,a.length) withString:updated];label.attributedText=a;}
+   }
+   // Neutral secondary text stays bright against violet. Preserve colored
+   // warnings/status values and disabled alpha owned by the native UI.
+   CGFloat r=0,g=0,b=0,alpha=0;
+   if([label.textColor getRed:&r green:&g blue:&b alpha:&alpha]&&fabs(r-g)<0.12&&fabs(g-b)<0.12&&r<0.85){
+    UIColor *readable=[UIColor colorWithRed:0.94 green:0.92 blue:0.98 alpha:1];
+    label.textColor=readable;
+    if(label.attributedText.length){NSMutableAttributedString *a=[label.attributedText mutableCopy];
+     [a enumerateAttribute:NSForegroundColorAttributeName inRange:NSMakeRange(0,a.length) options:0 usingBlock:^(id value,NSRange range,BOOL *stop){
+      CGFloat ar=0,ag=0,ab=0,aa=0;
+      if(!value||([value isKindOfClass:UIColor.class]&&[value getRed:&ar green:&ag blue:&ab alpha:&aa]&&fabs(ar-ag)<0.12&&fabs(ag-ab)<0.12))
+       [a addAttribute:NSForegroundColorAttributeName value:readable range:range];
+     }];label.attributedText=a;
+    }
+   }
  }
  if([v isKindOfClass:UIButton.class]){
   UIButton *b=(id)v;
   for(NSNumber *state in @[@0,@1,@2,@4]){NSString *old=[b titleForState:state.unsignedIntegerValue];if(old){NSString *updated=brandText(old);if(![updated isEqualToString:old])[b setTitle:updated forState:state.unsignedIntegerValue];if(paymentText(updated))b.hidden=YES;}}
   CGFloat w=CGRectGetWidth(b.bounds),h=CGRectGetHeight(b.bounds);
-    if(w>75&&h>=28){b.backgroundColor=purple();b.layer.borderColor=bubbleOutline().CGColor;b.layer.borderWidth=1;}
-    if([b viewWithTag:0x46424156])avatarButton(b);
-    else if(crownImage([b imageForState:UIControlStateNormal]))[b setImage:headerHeart() forState:UIControlStateNormal];
+     if([b viewWithTag:0x46424156]){avatarButton(b);return;}
+     CGFloat red=0,green=0,blue=0,alpha=0;
+     BOOL swatch=w<=30&&h<=30&&[b.backgroundColor getRed:&red green:&green blue:&blue alpha:&alpha]&&alpha>=0.99&&(green>0.8||blue>0.8)&&red<0.15;
+     if(w>=28&&h>=27&&!swatch)applyButtonFill(b,buttonRoleFill(b));
+     else b.tintColor=UIColor.whiteColor;
+     if(crownImage([b imageForState:UIControlStateNormal]))[b setImage:headerHeart() forState:UIControlStateNormal];
   }
   if([v isKindOfClass:UIImageView.class]&&v.tag!=0x46424156){UIImageView *image=(id)v;if(crownImage(image.image)){
    image.image=headerHeart();image.contentMode=UIViewContentModeScaleAspectFit;image.clipsToBounds=YES;
@@ -271,7 +319,7 @@ static void layoutActivationButtons(id owner){
   button.contentEdgeInsets=UIEdgeInsetsZero;button.titleEdgeInsets=UIEdgeInsetsZero;
   button.titleLabel.textAlignment=NSTextAlignmentCenter;
   button.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-  button.backgroundColor=purple();
+  applyButtonFill(button,button==activate?actionBlue():neutralButton());
   button.layer.cornerRadius=22;button.layer.borderWidth=1;
   button.layer.borderColor=bubbleOutline().CGColor;button.clipsToBounds=YES;
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
