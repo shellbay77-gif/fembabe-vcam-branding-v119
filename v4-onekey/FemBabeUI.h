@@ -5,7 +5,7 @@
 #import <dlfcn.h>
 static IMP original,originalLogin;
 static IMP originalExpired;
-static char busyKey, inputKey;
+static char busyKey, inputKey, themeQueuedKey, themeRefreshingKey;
 // Bright violet palette sampled visually from the user's FemBabe icon reference.
 static UIColor *purple(void){return [UIColor colorWithRed:139.0/255 green:76.0/255 blue:246.0/255 alpha:1];}
 static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green:70.0/255 blue:232.0/255 alpha:1];}
@@ -351,15 +351,32 @@ static void clearWindowBackdrop(UIView *view,CGSize windowSize,unsigned depth){
  for(UIView *child in view.subviews)clearWindowBackdrop(child,windowSize,depth+1);
 }
 static void themeOwnedWindows(id self){
+ if([objc_getAssociatedObject(self,&themeRefreshingKey) boolValue])return;
+ objc_setAssociatedObject(self,&themeRefreshingKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ NSMutableSet *visited=[NSMutableSet set];
  for(const char **p=(const char*[]){"window","menuWindow","panelWindow","buttonWindow","mediaListWindow","alertHostWindow",NULL};*p;p++){
   UIWindow *window=get(self,*p);if(![window isKindOfClass:UIWindow.class])continue;
   if([window isKindOfClass:NSClassFromString(@"AVSPassthroughWindow")]){prepareFloatingWindow(window);continue;}
-  clearWindowBackdrop(window,window.bounds.size,0);themeView(window);
+   clearWindowBackdrop(window,window.bounds.size,0);themeView(window);
+   [visited addObject:window];
+  }
+ for(const char **p=(const char*[]){"blurView","panelBlur",NULL};*p;p++){
+  UIView *surface=get(self,*p);if(![surface isKindOfClass:UIView.class])continue;
+  // Window traversal already visited panels attached to that window.
+  if(!surface.window||![visited containsObject:surface.window])themeView(surface);
  }
- for(const char **p=(const char*[]){"blurView","panelBlur",NULL};*p;p++)themeView(get(self,*p));
  protectStatusLabel(get(self,"_avs_cfg_statusLabel"));
  UIView *wallet=get(self,"walletButton");if([wallet isKindOfClass:UIView.class])wallet.hidden=YES;
-  UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
+   UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
+ objc_setAssociatedObject(self,&themeRefreshingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void queueThemeRefresh(id owner){
+ if([objc_getAssociatedObject(owner,&themeQueuedKey) boolValue]||[objc_getAssociatedObject(owner,&themeRefreshingKey) boolValue])return;
+ objc_setAssociatedObject(owner,&themeQueuedKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+ dispatch_async(dispatch_get_main_queue(),^{
+  objc_setAssociatedObject(owner,&themeQueuedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  themeOwnedWindows(owner);
+ });
 }
 static void layoutActivationButtons(id owner){
  if(![owner respondsToSelector:sel_registerName("currentMode")]||integerValue(owner,"currentMode")!=0)return;
@@ -400,7 +417,9 @@ static void themeObjectArg(id self,SEL cmd,id value){
  if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
  IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);
  if([value isKindOfClass:NSClassFromString(@"AVSPassthroughWindow")])prepareFloatingWindow(value);else themeView(value);
- themeOwnedWindows(self);
+  // Setters are called repeatedly while a menu is assembled. Theme the newly
+  // supplied view immediately and coalesce the remaining owner traversal.
+  queueThemeRefresh(self);
  if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
 }
 static void addThemeHook(Class c,const char *name,BOOL objectArg){
@@ -516,6 +535,7 @@ static NSString *readableCustomerError(id self,SEL cmd,NSString *message){
  return @"Activation could not be completed. Please try again.";
 }
 static void installErrorMappers(void){
+  static BOOL installed;if(installed)return;installed=YES;
  unsigned count=0;Class *classes=objc_copyClassList(&count);
  for(unsigned i=0;i<count&&errorMapperCount<8;i++){
   Class c=classes[i];if(![NSStringFromClass(c) hasPrefix:@"AVS"])continue;
@@ -548,6 +568,7 @@ static void skipChannelBuilder(id self,SEL cmd,id title,id body){
  if([self respondsToSelector:next])((void(*)(id,SEL,BOOL))objc_msgSend)(self,next,NO);
 }
 static void login(id self,SEL cmd){
+ installErrorMappers();
  if([objc_getAssociatedObject(self,&busyKey) boolValue])return;
  UITextField *visible=visibleInput(get(self,"window"));
  UITextField *email=get(self,"_avs_cfg_emailFld"),*password=get(self,"_avs_cfg_passFld");
@@ -572,7 +593,8 @@ static void install(unsigned attempt){
  Method m=c?class_getInstanceMethod(c,sel_registerName("buildAndShow")):NULL;
  Method l=c?class_getInstanceMethod(c,sel_registerName("handleLogin")):NULL;
    if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
-   installErrorMappers();
+    // Runtime-wide class enumeration is not required to draw the first frame.
+    dispatch_async(dispatch_get_main_queue(),^{installErrorMappers();});
    Method error=class_getInstanceMethod(c,sel_registerName("showError:"));if(error)originalShowError=method_setImplementation(error,(IMP)cleanError);
    Method ex=class_getInstanceMethod(c,sel_registerName("_avs_pres_showExp"));
    Method wallet=class_getInstanceMethod(c,sel_registerName("showWallet"));
