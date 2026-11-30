@@ -6,8 +6,10 @@
 static IMP original,originalLogin;
 static IMP originalExpired;
 static char busyKey, inputKey;
-static UIColor *purple(void){return [UIColor colorWithRed:0.60 green:0.26 blue:0.92 alpha:1];}
-static UIColor *purpleSurface(void){return [UIColor colorWithRed:0.16 green:0.065 blue:0.25 alpha:0.96];}
+// Bright violet palette sampled visually from the user's FemBabe icon reference.
+static UIColor *purple(void){return [UIColor colorWithRed:139.0/255 green:76.0/255 blue:246.0/255 alpha:1];}
+static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green:70.0/255 blue:232.0/255 alpha:0.98];}
+static UIColor *purpleHighlight(void){return [UIColor colorWithRed:160.0/255 green:99.0/255 blue:255.0/255 alpha:1];}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
 static UIImage *avatarImage(void){
  static UIImage *image;static dispatch_once_t once;
@@ -21,6 +23,12 @@ static UIImage *sizedAvatar(CGFloat side){
  // Text attachments must never retain the source image's 256-point natural size.
  UIGraphicsImageRenderer *renderer=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(side,side)];
  return [[renderer imageWithActions:^(UIGraphicsImageRendererContext *context){[source drawInRect:CGRectMake(0,0,side,side)];}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+static UIImage *headerHeart(void){
+ static UIImage *image;static dispatch_once_t once;
+ dispatch_once(&once,^{UIGraphicsImageRenderer *r=[[UIGraphicsImageRenderer alloc]initWithSize:CGSizeMake(24,24)];
+  image=[[r imageWithActions:^(UIGraphicsImageRendererContext *context){[@"🤍" drawInRect:CGRectMake(0,0,24,24) withAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:21]}];}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+ });return image;
 }
 @interface FemBabeAvatarView : UIView
 @end
@@ -102,7 +110,11 @@ static NSString *brandText(NSString *text){
  }
  text=[text stringByReplacingOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
  text=[text stringByReplacingOccurrencesOfString:@"@activation.invalid" withString:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.18"];
+ for(NSString *glyph in @[@"👑",@"♛",@"♕"])text=[text stringByReplacingOccurrencesOfString:glyph withString:@"🤍"];
+ static NSRegularExpression *codes;static dispatch_once_t once;
+ dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
+ text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.19"];
  return text;
 }
 static BOOL paymentText(NSString *text){
@@ -113,18 +125,22 @@ static BOOL paymentText(NSString *text){
 static void themeLayers(CALayer *layer,unsigned depth){
  if(depth>5)return;
  if(layer.borderWidth>0)layer.borderColor=bubbleOutline().CGColor;
- if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)[UIColor colorWithRed:0.36 green:0.12 blue:0.59 alpha:0.98].CGColor,(id)purpleSurface().CGColor];
+ if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)purpleHighlight().CGColor,(id)purpleSurface().CGColor];
  for(CALayer *child in layer.sublayers)themeLayers(child,depth+1);
 }
 static void themeView(UIView *v){
  if(![v isKindOfClass:UIView.class])return;
  v.tintColor=purple();
  CGFloat red,green,blue,alpha;
- if(v.backgroundColor&&[v.backgroundColor getRed:&red green:&green blue:&blue alpha:&alpha]&&alpha>0.15&&fabs(red-green)<0.06&&fabs(green-blue)<0.06&&red<0.65&&!([v isKindOfClass:UIWindow.class]))v.backgroundColor=[purpleSurface() colorWithAlphaComponent:alpha];
+  if(v.backgroundColor&&[v.backgroundColor getRed:&red green:&green blue:&blue alpha:&alpha]&&alpha>0.15&&!([v isKindOfClass:UIWindow.class])){
+   BOOL neutral=fabs(red-green)<0.06&&fabs(green-blue)<0.06&&red<0.65;
+   BOOL darkPurple=blue>green&&red>green&&red<0.55&&green<0.30;
+   if(neutral||darkPurple)v.backgroundColor=purpleSurface();
+  }
  themeLayers(v.layer,0);
  if([v isKindOfClass:UIVisualEffectView.class]){
   UIVisualEffectView *blur=(id)v;
-  blur.contentView.backgroundColor=[purpleSurface() colorWithAlphaComponent:0.86];
+   blur.contentView.backgroundColor=purpleSurface();
    blur.layer.borderColor=bubbleOutline().CGColor;
   blur.layer.borderWidth=1;
  }
@@ -137,29 +153,17 @@ static void themeView(UIView *v){
    NSString *updated=brandText(a.string);
    if(![updated isEqualToString:a.string]){[a replaceCharactersInRange:NSMakeRange(0,a.length) withString:updated];label.attributedText=a;}
   }
-  // Header crowns may be text glyphs rather than SF Symbols.
-  NSString *text=label.attributedText.string?:label.text;
-  for(NSString *glyph in (text.length?@[@"👑",@"♛",@"♕"]:@[])){
-   NSRange range=[text rangeOfString:glyph];
-   if(range.location!=NSNotFound&&avatarImage()){
-    NSMutableAttributedString *a=label.attributedText?[label.attributedText mutableCopy]:[[NSMutableAttributedString alloc]initWithString:text attributes:@{NSFontAttributeName:label.font,NSForegroundColorAttributeName:label.textColor}];
-     CGFloat size=MIN(24,label.font.lineHeight);NSTextAttachment *attachment=[NSTextAttachment new];attachment.image=sizedAvatar(size);
-    attachment.bounds=CGRectMake(0,-3,size,size);[a replaceCharactersInRange:range withAttributedString:[NSAttributedString attributedStringWithAttachment:attachment]];
-    label.attributedText=a;break;
-   }
-  }
  }
  if([v isKindOfClass:UIButton.class]){
   UIButton *b=(id)v;
   for(NSNumber *state in @[@0,@1,@2,@4]){NSString *old=[b titleForState:state.unsignedIntegerValue];if(old){NSString *updated=brandText(old);if(![updated isEqualToString:old])[b setTitle:updated forState:state.unsignedIntegerValue];if(paymentText(updated))b.hidden=YES;}}
   CGFloat w=CGRectGetWidth(b.bounds),h=CGRectGetHeight(b.bounds);
-   if(w>75&&h>=28){b.backgroundColor=[purple() colorWithAlphaComponent:0.30];b.layer.borderColor=bubbleOutline().CGColor;b.layer.borderWidth=1;}
-   if(crownImage([b imageForState:UIControlStateNormal])||[b viewWithTag:0x46424156])avatarButton(b);
+    if(w>75&&h>=28){b.backgroundColor=purple();b.layer.borderColor=bubbleOutline().CGColor;b.layer.borderWidth=1;}
+    if([b viewWithTag:0x46424156])avatarButton(b);
+    else if(crownImage([b imageForState:UIControlStateNormal]))[b setImage:headerHeart() forState:UIControlStateNormal];
   }
- if([v isKindOfClass:UIImageView.class]&&v.tag!=0x46424156){UIImageView *image=(id)v;if(crownImage(image.image)&&avatarImage()){
-   image.image=sizedAvatar(MIN(44,MAX(12,MIN(image.bounds.size.width,image.bounds.size.height))));image.contentMode=UIViewContentModeScaleAspectFill;image.clipsToBounds=YES;
-  image.layer.cornerRadius=MIN(image.bounds.size.width,image.bounds.size.height)/2;
-  image.layer.borderColor=bubbleOutline().CGColor;image.layer.borderWidth=1;
+  if([v isKindOfClass:UIImageView.class]&&v.tag!=0x46424156){UIImageView *image=(id)v;if(crownImage(image.image)){
+   image.image=headerHeart();image.contentMode=UIViewContentModeScaleAspectFit;image.clipsToBounds=YES;
  }}
  if([v isKindOfClass:UISwitch.class])((UISwitch*)v).onTintColor=purple();
  if([v isKindOfClass:UISlider.class])((UISlider*)v).minimumTrackTintColor=purple();
@@ -211,10 +215,36 @@ static void themeOwnedWindows(id self){
  UIView *wallet=get(self,"walletButton");if([wallet isKindOfClass:UIView.class])wallet.hidden=YES;
   UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
 }
+static void layoutActivationButtons(id owner){
+ if(![owner respondsToSelector:sel_registerName("currentMode")]||integerValue(owner,"currentMode")!=0)return;
+ UIButton *activate=get(owner,"accessButton"),*bot=get(owner,"loginForgotButton");
+ if(![activate isKindOfClass:UIButton.class]||![bot isKindOfClass:UIButton.class])return;
+ for(UIButton *button in @[activate,bot]){
+  UIView *parent=button.superview;if(!parent)continue;
+  CGFloat width=MIN(200,MAX(0,parent.bounds.size.width-40));
+  CGRect frame=button.frame;frame.size=CGSizeMake(width,44);
+  frame.origin.x=CGRectGetMidX(parent.bounds)-width/2;
+  if(button==bot&&parent==activate.superview)frame.origin.y=CGRectGetMinY(activate.frame)-56;
+  button.frame=frame;
+  button.configuration=nil;
+  button.contentHorizontalAlignment=UIControlContentHorizontalAlignmentCenter;
+  button.contentVerticalAlignment=UIControlContentVerticalAlignmentCenter;
+  button.contentEdgeInsets=UIEdgeInsetsZero;button.titleEdgeInsets=UIEdgeInsetsZero;
+  button.titleLabel.textAlignment=NSTextAlignmentCenter;
+  button.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+  button.backgroundColor=purple();
+  button.layer.cornerRadius=22;button.layer.borderWidth=1;
+  button.layer.borderColor=bubbleOutline().CGColor;button.clipsToBounds=YES;
+  for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
+  [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+ }
+}
 static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
 static void themeObjectArg(id self,SEL cmd,id value){
  if(cmd==sel_registerName("setFloatingButton:")&&[value isKindOfClass:UIButton.class])avatarButton(value);
+ if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
  IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL,id))imp)(self,cmd,value);themeView(value);themeOwnedWindows(self);
+ if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
 }
 static void addThemeHook(Class c,const char *name,BOOL objectArg){
  Method m=c?class_getInstanceMethod(c,sel_registerName(name)):NULL;
@@ -224,7 +254,7 @@ static void addThemeHook(Class c,const char *name,BOOL objectArg){
 }
 static void labels(UIView *v){
  if([v isKindOfClass:UILabel.class]){UILabel*l=(id)v;NSString*t=l.text.lowercaseString;
- if([t isEqual:@"email"]||[t isEqual:@"e-mail"])l.text=@"ACTIVATION KEY";
+  if([t isEqual:@"email"]||[t isEqual:@"e-mail"]||[t isEqual:@"activation key"]){l.text=@"ACTIVATION KEY";l.textAlignment=NSTextAlignmentCenter;}
  if([t isEqual:@"password"]||[t isEqual:@"save login & password"])l.hidden=YES;
  NSString *updated=brandText(l.text);if(![updated isEqualToString:l.text])l.text=updated;
  }
@@ -253,8 +283,24 @@ static void build(id self,SEL cmd){
  UITextField *email=get(self,"_avs_cfg_emailFld"),*pass=get(self,"_avs_cfg_passFld");
   if(![email isKindOfClass:UITextField.class]||![pass isKindOfClass:UITextField.class])return;
   if([email.text hasSuffix:@"@activation.invalid"])email.text=[email.text substringToIndex:email.text.length-@"@activation.invalid".length];
- email.placeholder=@"Paste activation key";email.accessibilityLabel=@"Activation key";
- objc_setAssociatedObject(self,&inputKey,email,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  // The native engine owns an email field and mutates it asynchronously. Keep
+  // that credential adapter hidden; the user edits a separate key-only field.
+  UITextField *internalEmail=email;
+  UITextField *visible=objc_getAssociatedObject(self,&inputKey);
+  if(![visible isKindOfClass:UITextField.class]||visible.superview!=internalEmail.superview){
+   visible=[[UITextField alloc]initWithFrame:internalEmail.frame];
+   visible.font=internalEmail.font;visible.textColor=internalEmail.textColor;
+   visible.backgroundColor=internalEmail.backgroundColor;visible.borderStyle=internalEmail.borderStyle;
+   visible.layer.cornerRadius=internalEmail.layer.cornerRadius;visible.layer.borderWidth=internalEmail.layer.borderWidth;
+   visible.layer.borderColor=bubbleOutline().CGColor;visible.clipsToBounds=YES;
+   UIView *padding=[[UIView alloc]initWithFrame:CGRectMake(0,0,12,1)];visible.leftView=padding;visible.leftViewMode=UITextFieldViewModeAlways;
+   visible.text=internalEmail.text;
+   [internalEmail.superview addSubview:visible];
+   objc_setAssociatedObject(self,&inputKey,visible,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  }
+  internalEmail.hidden=YES;internalEmail.accessibilityLabel=nil;
+  email=visible;email.hidden=NO;email.frame=internalEmail.frame;
+  email.placeholder=@"Paste activation key";email.accessibilityLabel=@"Activation key";
  email.keyboardType=UIKeyboardTypeASCIICapable;email.autocorrectionType=UITextAutocorrectionTypeNo;
  email.smartDashesType=UITextSmartDashesTypeNo;email.spellCheckingType=UITextSpellCheckingTypeNo;
  email.autocapitalizationType=UITextAutocapitalizationTypeAllCharacters;
@@ -276,7 +322,7 @@ static void build(id self,SEL cmd){
  // Do not expose an internal credential alias as a second credential to users.
  NSString *suffix=@"@activation.invalid";
  if([email.text hasSuffix:suffix])email.text=[email.text substringToIndex:email.text.length-suffix.length];
- UIView*top=email;while(top.superview)top=top.superview;labels(top);themeView(top);
+  UIView*top=email;while(top.superview)top=top.superview;labels(top);themeView(top);layoutActivationButtons(self);
 }
 static void expiredLogin(id self){
  // A periodic validation must not rebuild a visible form while the user types.
@@ -296,6 +342,24 @@ static void currencyBuild(id self,SEL cmd){expiredLogin(self);}
 static void botOnly(id self,SEL cmd){expiredLogin(self);}
 static void notice(id owner,NSString*message){
  SEL sel=sel_registerName("showError:");if([owner respondsToSelector:sel])((void(*)(id,SEL,id))objc_msgSend)(owner,sel,message);
+}
+static IMP originalShowError;
+static void cleanError(id self,SEL cmd,NSString *message){
+ ((void(*)(id,SEL,id))originalShowError)(self,cmd,brandText(message));
+ themeOwnedWindows(self);
+}
+static void noChannelInvite(id self,SEL cmd){}
+static void skipChannelScreen(id self,SEL cmd){
+ // Preserve the original continuation when a caller is already in a welcome
+ // flow, but never create the promotional channel window.
+ SEL next=sel_registerName("welcomeDismissAndContinue");
+ if([self respondsToSelector:next])((void(*)(id,SEL))objc_msgSend)(self,next);
+}
+static void skipChannelBuilder(id self,SEL cmd,id title,id body){
+ NSInteger mode=integerValue(self,"currentMode");
+ if(mode==13){skipChannelScreen(self,cmd);return;}
+ SEL next=sel_registerName("_finishTelegramWindowOpenScreen:");
+ if([self respondsToSelector:next])((void(*)(id,SEL,BOOL))objc_msgSend)(self,next,NO);
 }
 static void login(id self,SEL cmd){
  if([objc_getAssociatedObject(self,&busyKey) boolValue])return;
@@ -321,7 +385,8 @@ static void install(unsigned attempt){
  Class c=NSClassFromString(@"AVSPresentationController");
  Method m=c?class_getInstanceMethod(c,sel_registerName("buildAndShow")):NULL;
  Method l=c?class_getInstanceMethod(c,sel_registerName("handleLogin")):NULL;
-  if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
+   if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
+   Method error=class_getInstanceMethod(c,sel_registerName("showError:"));if(error)originalShowError=method_setImplementation(error,(IMP)cleanError);
    Method ex=class_getInstanceMethod(c,sel_registerName("_avs_pres_showExp"));
    Method wallet=class_getInstanceMethod(c,sel_registerName("showWallet"));
    Method currency=class_getInstanceMethod(c,sel_registerName("showCurrencySelector"));
@@ -332,7 +397,11 @@ static void install(unsigned attempt){
    if(currency)method_setImplementation(currency,(IMP)currencyScreen);
    if(wb)method_setImplementation(wb,(IMP)walletBuild);
    if(cb)method_setImplementation(cb,(IMP)currencyBuild);
-   class_addMethod(c,sel_registerName("fembabeOpenBot"),(IMP)openBot,"v@:");
+    class_addMethod(c,sel_registerName("fembabeOpenBot"),(IMP)openBot,"v@:");
+    for(const char **p=(const char*[]){"showTelegramPrompt",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)noChannelInvite);}
+    for(const char **p=(const char*[]){"showWelcome","buildAndShowWelcome",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)skipChannelScreen);}
+    Method channel=class_getInstanceMethod(c,sel_registerName("buildAndShowTelegramWithTitle:body:"));if(channel)method_setImplementation(channel,(IMP)skipChannelBuilder);
+    Class config=NSClassFromString(@"AVSServiceConfiguration");Method invite=config?class_getInstanceMethod(config,sel_registerName("pokeTelegramInviteAfterLogin")):NULL;if(invite)method_setImplementation(invite,(IMP)noChannelInvite);
    for(const char **p=(const char*[]){"openTelegramChannel","handleTelegramJoin",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)openBot);}
    // Remove entry points that construct payment screens or create payments.
    for(const char **p=(const char*[]){"walletRechargeTapped","walletResumePayment","showCoinSelectionForAmount:","_pixRechargeAmount:","createCryptoPaymentWithAmount:currency:","showPIXWindowWithCode:amount:","showCryptoWindowWithAddress:cryptoAmount:cryptoCurrency:fiatAmount:paymentId:display:commit:","handlePlanRecharge:","handlePlanPurchase:",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)botOnly);}
