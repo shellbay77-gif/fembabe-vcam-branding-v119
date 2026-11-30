@@ -29,6 +29,7 @@ jobs:
               if(![customerError(@"FEMBABE: This key has expired.",nil) isEqualToString:@"This key has expired."])return 9;
               if(![customerError(@"Connection timed out",@"FEMBABE: Invalid activation key.") isEqualToString:@"Connection timed out"])return 10;
               if(![customerError(@"Authentication failed [0xE09]",nil) isEqualToString:invalid])return 11;
+              if(![brandText(@"Remaining: 23m · ABCD-2345-WXYZ-6789@activation.invalid") isEqualToString:@"Remaining: 23m · ABCD-2345-WXYZ-6789"])return 12;
           } return 0; }
           EOF
           } > "$RUNNER_TEMP/keytest.m"

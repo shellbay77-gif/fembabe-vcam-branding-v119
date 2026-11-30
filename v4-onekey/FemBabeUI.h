@@ -83,7 +83,7 @@ static void avatarButton(UIButton *button){
   [button bringSubviewToFront:view];
 }
 static BOOL crownImage(UIImage *image){return image&&[[image.description lowercaseString] containsString:@"crown"];}
-static void openBot(id self,SEL cmd){
+static void openExternal(id self,NSString *url){
  // SpringBoard-owned windows survive app switches. Dismiss through the native
  // lifecycle first, without its fade leaving a purple window over Telegram.
  Class presentation=NSClassFromString(@"AVSPresentationController");
@@ -96,8 +96,10 @@ static void openBot(id self,SEL cmd){
  if([owner respondsToSelector:dismiss])((void(*)(id,SEL))objc_msgSend)(owner,dismiss);
  Class panel=NSClassFromString(@"AVSPreferencePanel");
  if([self isKindOfClass:panel]&&[self respondsToSelector:sel_registerName("hide")])((void(*)(id,SEL))objc_msgSend)(self,sel_registerName("hide"));
- [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://t.me/FemBabeVCAM_bot"] options:@{} completionHandler:nil];
+ [[UIApplication sharedApplication] openURL:[NSURL URLWithString:url] options:@{} completionHandler:nil];
 }
+static void openBot(id self,SEL cmd){openExternal(self,@"https://t.me/FemBabeVCAM_bot");}
+static void openSupport(id self,SEL cmd){openExternal(self,@"https://t.me/riontrades");}
 // Accept the two common paste shapes. Never guess substitutions like 0 -> O.
 static BOOL wireFormat(NSString *value){
  if(value.length!=19)return NO;
@@ -144,13 +146,31 @@ static NSString *brandText(NSString *text){
  static NSRegularExpression *codes;static dispatch_once_t once;
  dispatch_once(&once,^{codes=[NSRegularExpression regularExpressionWithPattern:@"[ \\t]*\\[?0[xX][A-Za-z0-9]+\\]?" options:0 error:NULL];});
  text=[codes stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0,text.length) withTemplate:@""];
- text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.24"];
+ text=[text stringByReplacingOccurrencesOfString:@"v4.0.0" withString:@"v4.0.25"];
  return text;
 }
 static BOOL paymentText(NSString *text){
  NSString *s=text.lowercaseString;
  for(NSString *word in @[@"wallet",@"recharge",@"buy plan",@"purchase plan",@"balance",@"pix",@"crypto",@"choose your currency"])if([s containsString:word])return YES;
  return NO;
+}
+@interface FemBabeStatusLabel : UILabel
+@end
+@implementation FemBabeStatusLabel
+- (void)setText:(NSString *)text{[super setText:brandText(text)];}
+- (void)setAttributedText:(NSAttributedString *)text{
+ if(!text){[super setAttributedText:nil];return;}
+ NSMutableAttributedString *clean=[text mutableCopy];NSString *updated=brandText(text.string);
+ if(![updated isEqualToString:text.string])[clean replaceCharactersInRange:NSMakeRange(0,clean.length) withString:updated];
+ [super setAttributedText:clean];
+}
+@end
+static void protectStatusLabel(UILabel *label){
+ if(![label isKindOfClass:UILabel.class])return;
+ // Only replace the exact plain UILabel instance used by the native menu.
+ if(object_getClass(label)==UILabel.class)object_setClass(label,FemBabeStatusLabel.class);
+ if(label.attributedText)label.attributedText=label.attributedText;else label.text=label.text;
+ label.adjustsFontSizeToFitWidth=YES;label.minimumScaleFactor=0.65;
 }
 static void themeLayers(CALayer *layer,unsigned depth){
  // Only decorate the view's own gradient, never UIKit's control internals.
@@ -205,7 +225,25 @@ static void themeView(UIView *v){
   blur.layer.borderWidth=1;
  }
  if([v isKindOfClass:UILabel.class]){
-   UILabel *label=(id)v;NSString *old=label.text;
+    UILabel *label=(id)v;NSString *old=label.text;
+    if([old.lowercaseString hasPrefix:@"remaining:"])protectStatusLabel(label);
+    NSString *versionText=label.attributedText.string?:label.text;
+    if([versionText hasPrefix:@"v4.0."]&&versionText.length<16){
+     label.attributedText=nil;label.text=@"v4.0.25";old=label.text;
+     CGRect frame=label.frame;CGFloat right=label.superview.bounds.size.width-16;
+     // Footer website occupies the same row. Reserve both fields rather than
+     // widening the version over the adjacent link.
+     for(UIView *sibling in label.superview.subviews)if([sibling isKindOfClass:UIButton.class]){
+      UIButton *link=(id)sibling;NSString *text=[link titleForState:UIControlStateNormal];
+      if([text containsString:@"v.fembabe.org"]&&fabs(CGRectGetMidY(link.frame)-CGRectGetMidY(frame))<18){
+       CGRect linkFrame=link.frame;linkFrame.origin.x=MAX(100,right-linkFrame.size.width);link.frame=linkFrame;
+       frame.origin.x=16;right=CGRectGetMinX(linkFrame)-12;break;
+      }
+     }
+     frame.size.width=MIN(MAX(frame.size.width,72),MAX(0,right-frame.origin.x));label.frame=frame;
+     label.numberOfLines=1;label.adjustsFontSizeToFitWidth=YES;label.minimumScaleFactor=0.7;
+     label.lineBreakMode=NSLineBreakByClipping;
+    }
    // The branded title uses a separate attributed/symbol rendering path in
    // some native screens. Replace the complete title rather than searching
    // only for an emoji crown in its text.
@@ -240,6 +278,12 @@ static void themeView(UIView *v){
  if([v isKindOfClass:UIButton.class]){
   UIButton *b=(id)v;
   for(NSNumber *state in @[@0,@1,@2,@4]){NSString *old=[b titleForState:state.unsignedIntegerValue];if(old){NSString *updated=brandText(old);if(![updated isEqualToString:old])[b setTitle:updated forState:state.unsignedIntegerValue];if(paymentText(updated))b.hidden=YES;}}
+  if([[b titleForState:UIControlStateNormal].lowercaseString containsString:@"contact support"]){
+   [b removeTarget:nil action:NULL forControlEvents:UIControlEventTouchUpInside];
+   // Route only this tweak-owned button; no global URL interception.
+   Class c=NSClassFromString(@"AVSPresentationController");id target=get(c,"shared");
+   if(target)[b addTarget:target action:sel_registerName("fembabeOpenSupport") forControlEvents:UIControlEventTouchUpInside];
+  }
   CGFloat w=CGRectGetWidth(b.bounds),h=CGRectGetHeight(b.bounds);
      if([b viewWithTag:0x46424156]){avatarButton(b);return;}
      CGFloat red=0,green=0,blue=0,alpha=0;
@@ -313,6 +357,7 @@ static void themeOwnedWindows(id self){
   clearWindowBackdrop(window,window.bounds.size,0);themeView(window);
  }
  for(const char **p=(const char*[]){"blurView","panelBlur",NULL};*p;p++)themeView(get(self,*p));
+ protectStatusLabel(get(self,"_avs_cfg_statusLabel"));
  UIView *wallet=get(self,"walletButton");if([wallet isKindOfClass:UIView.class])wallet.hidden=YES;
   UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
 }
@@ -349,6 +394,7 @@ static void layoutActivationButtons(id owner){
 }
 static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
 static void themeObjectArg(id self,SEL cmd,id value){
+ if(cmd==sel_registerName("set_avs_cfg_statusLabel:"))protectStatusLabel(value);
  if(cmd==sel_registerName("setFloatingButton:")&&[value isKindOfClass:UIButton.class])avatarButton(value);
  if([value isKindOfClass:UIWindow.class])clearWindowBackdrop(value,[(UIWindow*)value bounds].size,0);
  if(cmd==sel_registerName("showWindow:"))layoutActivationButtons(self);
@@ -538,7 +584,8 @@ static void install(unsigned attempt){
    if(currency)method_setImplementation(currency,(IMP)currencyScreen);
    if(wb)method_setImplementation(wb,(IMP)walletBuild);
    if(cb)method_setImplementation(cb,(IMP)currencyBuild);
-    class_addMethod(c,sel_registerName("fembabeOpenBot"),(IMP)openBot,"v@:");
+     class_addMethod(c,sel_registerName("fembabeOpenBot"),(IMP)openBot,"v@:");
+     class_addMethod(c,sel_registerName("fembabeOpenSupport"),(IMP)openSupport,"v@:");
     for(const char **p=(const char*[]){"showTelegramPrompt",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)noChannelInvite);}
     for(const char **p=(const char*[]){"showWelcome","buildAndShowWelcome",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)skipChannelScreen);}
     Method channel=class_getInstanceMethod(c,sel_registerName("buildAndShowTelegramWithTitle:body:"));if(channel)method_setImplementation(channel,(IMP)skipChannelBuilder);
@@ -550,7 +597,7 @@ static void install(unsigned attempt){
    Class panel=NSClassFromString(@"AVSPreferencePanel"),overlay=NSClassFromString(@"AVSAccessibilityOverlay");
    for(Class cls in @[panel?:NSObject.class,overlay?:NSObject.class]){
     addThemeHook(cls,"show",NO);
-    for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:","setFloatingButton:",NULL};*p;p++)addThemeHook(cls,*p,YES);
+    for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:","setFloatingButton:","set_avs_cfg_statusLabel:",NULL};*p;p++)addThemeHook(cls,*p,YES);
    }
     addThemeHook(overlay,"_avs_ov_showPnl",NO);addThemeHook(overlay,"showMediaSlotsList",NO);
    Method walletTapped=panel?class_getInstanceMethod(panel,sel_registerName("walletTapped")):NULL;if(walletTapped)method_setImplementation(walletTapped,(IMP)openBot);
