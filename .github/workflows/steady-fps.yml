@@ -1,0 +1,30 @@
+name: Build steady-fps companion
+on:
+  push:
+    branches: [steady-fps-4.0.28]
+    paths: ['steady-fps/**', '.github/workflows/steady-fps.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ldid
+      - name: Unit-test injection gate on host
+        run: |
+          xcrun clang -Wall -Werror -std=c11 steady-fps/gate_test.c -o "$RUNNER_TEMP/gate_test"
+          "$RUNNER_TEMP/gate_test"
+      - name: Compile signed arm64e dylib
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -Wall -Werror -dynamiclib \
+            -install_name @rpath/FemBabeSteadyFPS.dylib \
+            -framework Foundation -framework AVFoundation -framework CoreMedia \
+            steady-fps/FemBabeSteadyFPS.m -o FemBabeSteadyFPS.dylib
+          ldid -S FemBabeSteadyFPS.dylib
+          lipo -info FemBabeSteadyFPS.dylib
+          otool -L FemBabeSteadyFPS.dylib
+          nm -u FemBabeSteadyFPS.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: steady-fps-arm64e
+          path: FemBabeSteadyFPS.dylib
