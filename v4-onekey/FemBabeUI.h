@@ -15,6 +15,20 @@ static UIColor *actionBlue(void){return [UIColor colorWithRed:34.0/255 green:83.
 static UIColor *neutralButton(void){return [UIColor colorWithRed:65.0/255 green:66.0/255 blue:77.0/255 alpha:1];}
 static UIColor *resetButton(void){return [UIColor colorWithRed:122.0/255 green:53.0/255 blue:61.0/255 alpha:1];}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
+// Floating bubble fill while Gallery mode is active (light blue instead of purple).
+static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:178.0/255 blue:245.0/255 alpha:1];}
+// Native AVSPreferencePanel.menuMode: 1 = USB (isUSBMode), 2 = Gallery (switchToGallery).
+// Never call +[AVSPreferencePanel shared] from painting code (it could create the panel during the
+// overlay's own setup); use the panel instance seen by our hooks, and the floating button last painted.
+static __weak id seenPanel;
+static __weak UIButton *seenFloatingButton;
+static void notePanel(id panel);
+static BOOL galleryModeActive(void){
+ id p=seenPanel;SEL mode=sel_registerName("menuMode");
+ if(!p||![p respondsToSelector:mode])return NO;
+ return ((int(*)(id,SEL))objc_msgSend)(p,mode)==2;
+}
+static UIColor *bubbleFill(void){return galleryModeActive()?galleryBubble():purple();}
 static UIImage *avatarImage(void){
  static UIImage *image;
  // A failed early lookup must not permanently cache a missing avatar.
@@ -49,6 +63,7 @@ static UIImage *headerHeart(void){
 }
 @end
 static void avatarButton(UIButton *button){
+ seenFloatingButton=button;
  UIImage *image=avatarImage();if(!image)return;
  const NSInteger tag=0x46424156;
  UIView *view=[button viewWithTag:tag];
@@ -63,7 +78,8 @@ static void avatarButton(UIButton *button){
  view.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
  view.clipsToBounds=YES;view.layer.cornerRadius=side/2;
  view.layer.borderColor=bubbleOutline().CGColor;view.layer.borderWidth=1;
-  button.backgroundColor=purple();button.tintColor=purple();
+  UIColor *bubble=bubbleFill();
+  button.backgroundColor=bubble;button.tintColor=bubble;
   // A native button background layer can cover backgroundColor. Paint the
   // exposed annulus explicitly immediately underneath the avatar instead.
   CAShapeLayer *ring=nil;
@@ -72,7 +88,7 @@ static void avatarButton(UIButton *button){
   [CATransaction begin];[CATransaction setDisableActions:YES];
   ring.frame=button.bounds;
   CGRect outer=CGRectInset(button.bounds,1.25,1.25);
-  ring.path=[UIBezierPath bezierPathWithOvalInRect:outer].CGPath;ring.fillColor=purple().CGColor;
+  ring.path=[UIBezierPath bezierPathWithOvalInRect:outer].CGPath;ring.fillColor=bubble.CGColor;
   [button.layer insertSublayer:ring below:view.layer];
   [CATransaction commit];
  button.layer.cornerRadius=MIN(button.bounds.size.width,button.bounds.size.height)/2;
@@ -208,7 +224,15 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
 }
 // Native state updates repaint controls without calling the menu's show method.
 // Intercept only individual FemBabe buttons, leaving actions and UIKit intact.
-static char persistentClassKey,persistentFillKey,persistentBusyKey,persistentFillEnabledKey;
+static char persistentClassKey,persistentFillKey,persistentBusyKey,persistentFillEnabledKey,connectButtonKey;
+// The native panel paints connectButton red while connected ("tap to disconnect"). Keep it the same
+// dark blue as the Gallery button instead of the maroon reset colour used for real stop/reset buttons.
+static BOOL isConnectButton(UIButton *button){
+ NSNumber *cached=objc_getAssociatedObject(button,&connectButtonKey);if(cached)return cached.boolValue;
+ BOOL found=NO;
+ for(id target in button.allTargets)for(NSString *action in [button actionsForTarget:target forControlEvent:UIControlEventTouchUpInside])if([action isEqualToString:@"connectTapped"])found=YES;
+ objc_setAssociatedObject(button,&connectButtonKey,@(found),OBJC_ASSOCIATION_RETAIN_NONATOMIC);return found;
+}
 static Class persistentBase(id button){return objc_getAssociatedObject(button,&persistentClassKey);}
 static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
  if(![objc_getAssociatedObject(self,&persistentFillEnabledKey) boolValue]){
@@ -220,7 +244,7 @@ static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
   if([color getRed:&r green:&g blue:&b alpha:&a]){
    BOOL neutral=fabs(r-g)<0.12&&fabs(g-b)<0.12;
    if(neutral)fill=neutralButton();
-   else if(r>g*1.4&&r>b*1.25)fill=resetButton();
+   else if(r>g*1.4&&r>b*1.25)fill=isConnectButton(self)?actionBlue():resetButton();
    else if(b>r*1.3&&b>g*1.15)fill=actionBlue();
   }
   objc_setAssociatedObject(self,&persistentFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -519,8 +543,9 @@ static void layoutActivationButtons(id owner){
  if(message){CGRect frame=message.frame;frame.origin.x=20;frame.size.width=activate.superview.bounds.size.width-40;
   frame.origin.y=CGRectGetMaxY(activate.frame)+10;frame.size.height=MAX(32,MIN(54,CGRectGetMinY(bot.frame)-frame.origin.y-8));message.frame=frame;}
 }
-static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);themeOwnedWindows(self);}
+static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);notePanel(self);themeOwnedWindows(self);}
 static void themeObjectArg(id self,SEL cmd,id value){
+ notePanel(self);
  if(cmd==sel_registerName("set_avs_cfg_statusLabel:"))protectStatusLabel(value);
  if(cmd==sel_registerName("setFloatingButton:")&&[value isKindOfClass:UIButton.class])avatarButton(value);
  if([value isKindOfClass:UIWindow.class])clearWindowBackdrop(value,[(UIWindow*)value bounds].size,0);
@@ -698,6 +723,55 @@ static void login(id self,SEL cmd){
  ((void(*)(id,SEL))originalLogin)(self,cmd);
  objc_setAssociatedObject(self,&busyKey,@NO,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+// --- Gallery: skip the "Select media / Use saved media / Import new" prompt -----------------------
+// Native flow (AVServicesd): galleryTapped -> (saved media exist) -> presentAlertTopmost:alert what:@"gallery_saved".
+// "Import new" then runs: [panel hide]; after 0.3 s -> [[AVSLocalDataProvider shared] _avs_dat_picker].
+// We do the same directly with a shorter beat. Fallbacks: run the alert's own "Import new" action,
+// else show the alert unchanged.
+static IMP originalPresentAlertTopmost,originalSetMenuMode;
+static BOOL openGalleryPickerDirect(id panel,id alert){
+ Class provider=NSClassFromString(@"AVSLocalDataProvider");
+ SEL hide=sel_registerName("hide"),shared=sel_registerName("shared"),picker=sel_registerName("_avs_dat_picker");
+ if(provider&&[panel respondsToSelector:hide]&&[provider respondsToSelector:shared]&&[provider instancesRespondToSelector:picker]){
+  ((void(*)(id,SEL))objc_msgSend)(panel,hide);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/10),dispatch_get_main_queue(),^{
+   id p=((id(*)(id,SEL))objc_msgSend)(provider,shared);
+   if(p)((void(*)(id,SEL))objc_msgSend)(p,picker);
+  });
+  return YES;
+ }
+ if([alert isKindOfClass:UIAlertController.class]){
+  NSArray *actions=((UIAlertController*)alert).actions;     // built order: use saved, import new, cancel
+  if(actions.count==3){
+   UIAlertAction *importNew=actions[1];id handler=nil;
+   @try{handler=[importNew valueForKey:@"handler"];}@catch(__unused NSException *e){}
+   if(handler){void(^run)(UIAlertAction*)=handler;dispatch_async(dispatch_get_main_queue(),^{run(importNew);});return YES;}
+  }
+ }
+ return NO;
+}
+static void notePanel(id panel);
+static void presentAlertTopmostHook(id self,SEL cmd,id alert,id what){
+ notePanel(self);
+ if([what isKindOfClass:NSString.class]&&[what isEqualToString:@"gallery_saved"]&&openGalleryPickerDirect(self,alert))return;
+ ((void(*)(id,SEL,id,id))originalPresentAlertTopmost)(self,cmd,alert,what);
+}
+// --- Gallery: repaint the floating bubble when the mode changes -----------------------------------
+static void refreshFloatingAvatar(void){
+ UIButton *floating=seenFloatingButton;
+ if([floating isKindOfClass:UIButton.class])avatarButton(floating);
+}
+static void notePanel(id panel){
+ Class cls=NSClassFromString(@"AVSPreferencePanel");
+ if(!cls||![panel isKindOfClass:cls]||seenPanel==panel)return;
+ seenPanel=panel;
+ dispatch_async(dispatch_get_main_queue(),^{refreshFloatingAvatar();});   // first sighting: paint the current mode
+}
+static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
+ ((void(*)(id,SEL,NSInteger))originalSetMenuMode)(self,cmd,mode);
+ notePanel(self);
+ dispatch_async(dispatch_get_main_queue(),^{refreshFloatingAvatar();});
+}
 static void install(unsigned attempt){
  installFloatingFirstFrame();
  Class c=NSClassFromString(@"AVSPresentationController");
@@ -737,6 +811,10 @@ static void install(unsigned attempt){
      for(const char **p=(const char*[]){"show","_enterMiniMode","_exitMiniMode","_miniApplyTexts",NULL};*p;p++)addThemeHook(gps,*p,NO);
      addThemeHook(gps,"_speedModeChanged:",YES);
    Method walletTapped=panel?class_getInstanceMethod(panel,sel_registerName("walletTapped")):NULL;if(walletTapped)method_setImplementation(walletTapped,(IMP)openBot);
+   Method alertTopmost=panel?class_getInstanceMethod(panel,sel_registerName("presentAlertTopmost:what:")):NULL;
+   if(alertTopmost&&method_getNumberOfArguments(alertTopmost)==4&&!originalPresentAlertTopmost)originalPresentAlertTopmost=method_setImplementation(alertTopmost,(IMP)presentAlertTopmostHook);
+   Method menuMode=panel?class_getInstanceMethod(panel,sel_registerName("setMenuMode:")):NULL;
+   if(menuMode&&method_getNumberOfArguments(menuMode)==3&&!originalSetMenuMode)originalSetMenuMode=method_setImplementation(menuMode,(IMP)setMenuModeHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
   Method website=class_getInstanceMethod(c,sel_registerName("openWebsite"));
   if(website&&method_getNumberOfArguments(website)==2)method_setImplementation(website,(IMP)openWebsite);
