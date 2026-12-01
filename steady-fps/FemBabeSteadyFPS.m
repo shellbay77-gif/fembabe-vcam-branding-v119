@@ -11,6 +11,8 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
+#import <mach-o/dyld.h>
 #import <notify.h>
 #import <os/log.h>
 #import <time.h>
@@ -130,7 +132,23 @@ static void FBSetDesiredLowLight(id self, SEL _cmd, unsigned long long mode) {
 static void FBUserChangedNight(id self, SEL _cmd, unsigned long long mode) {
     ((void (*)(id, SEL, unsigned long long))gOrigUserChangedNight)(self, _cmd, 0);
 }
+// If the Camera app turned Night mode on before our hooks were installed (it restores its saved setting
+// during launch), switch it off once per viewfinder through the app's own handler - the same call a
+// user tap makes, which is what fully fixes it. Triggered by the app's own frequent low-light checks.
+static char gNightForcedKey;
+static void FBForceNightOffOnce(id viewfinder) {
+    if (!viewfinder || objc_getAssociatedObject(viewfinder, &gNightForcedKey)) return;
+    objc_setAssociatedObject(viewfinder, &gNightForcedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak id weakViewfinder = viewfinder;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id v = weakViewfinder;
+        SEL handler = sel_registerName("_handleUserChangedToNightMode:");
+        if (v && [v respondsToSelector:handler])
+            ((void (*)(id, SEL, unsigned long long))objc_msgSend)(v, handler, 0);
+    });
+}
 static BOOL FBIsLowLightActive(id self, SEL _cmd) {
+    FBForceNightOffOnce(self);
     return NO;
 }
 static void FBChangeToLowLight(id self, SEL _cmd, long long mode) {
@@ -145,18 +163,24 @@ static void FBReplace(Class cls, const char *name, const char *types, IMP imp, I
     IMP previous = method_setImplementation(m, imp);
     if (orig) *orig = previous;
 }
+static BOOL gNightInstalled;
 static void FBInstallNightModeOff(void) {
-    static BOOL installed;
+    BOOL installed = gNightInstalled;
     if (installed) return;
     Class vf = NSClassFromString(@"CAMViewfinderViewController");
     Class cc = NSClassFromString(@"CUCaptureController");
     if (!vf) return;
-    installed = YES;
+    gNightInstalled = YES;
     FBReplace(vf, "_setDesiredLowLightControlMode:", "v24@0:8Q16", (IMP)FBSetDesiredLowLight, &gOrigSetDesiredLowLight);
     FBReplace(vf, "_handleUserChangedToNightMode:", "v24@0:8Q16", (IMP)FBUserChangedNight, &gOrigUserChangedNight);
     FBReplace(vf, "_isLowLightActiveForCurrentSettings", "B16@0:8", (IMP)FBIsLowLightActive, NULL);
     FBReplace(cc, "changeToLowLightMode:", "v24@0:8q16", (IMP)FBChangeToLowLight, &gOrigChangeToLowLight);
     os_log(gLog, "FemBabeSteadyFPS: Night mode disabled in Camera");
+}
+
+// Install as soon as the Camera UI code is loaded (before the app restores its Night-mode setting).
+static void FBImageAdded(const struct mach_header *mh, intptr_t slide) {
+    if (!gNightInstalled) FBInstallNightModeOff();
 }
 
 static void FBStartRunning(id self, SEL _cmd) {
@@ -188,8 +212,10 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         gOrigStartRunning = method_setImplementation(method, (IMP)FBStartRunning);
         if ([bundle.bundleIdentifier isEqualToString:@"com.apple.camera"]) {
             FBInstallNightModeOff();
-            if (!NSClassFromString(@"CAMViewfinderViewController"))          // CameraUI not loaded yet: retry on main
+            if (!gNightInstalled) {
+                _dyld_register_func_for_add_image(FBImageAdded);              // as soon as CameraUI is loaded
                 dispatch_async(dispatch_get_main_queue(), ^{ FBInstallNightModeOff(); });
+            }
         }
     }
 }
