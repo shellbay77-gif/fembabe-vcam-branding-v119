@@ -726,20 +726,11 @@ static void login(id self,SEL cmd){
 // --- Gallery: skip the "Select media / Use saved media / Import new" prompt -----------------------
 // Native flow (AVServicesd): galleryTapped -> (saved media exist) -> presentAlertTopmost:alert what:@"gallery_saved".
 // "Import new" then runs: [panel hide]; after 0.3 s -> [[AVSLocalDataProvider shared] _avs_dat_picker].
-// We do the same directly with a shorter beat. Fallbacks: run the alert's own "Import new" action,
-// else show the alert unchanged.
+// The 0.3 s matters: opening the picker before the panel finished hiding made imports fail
+// ("Import incomplete", 4.0.29). So run the alert's own "Import new" action (exact native path and
+// timing); only if that is unavailable, replay the same steps with the same 0.3 s. Else show the alert.
 static IMP originalPresentAlertTopmost,originalSetMenuMode;
 static BOOL openGalleryPickerDirect(id panel,id alert){
- Class provider=NSClassFromString(@"AVSLocalDataProvider");
- SEL hide=sel_registerName("hide"),shared=sel_registerName("shared"),picker=sel_registerName("_avs_dat_picker");
- if(provider&&[panel respondsToSelector:hide]&&[provider respondsToSelector:shared]&&[provider instancesRespondToSelector:picker]){
-  ((void(*)(id,SEL))objc_msgSend)(panel,hide);
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/10),dispatch_get_main_queue(),^{
-   id p=((id(*)(id,SEL))objc_msgSend)(provider,shared);
-   if(p)((void(*)(id,SEL))objc_msgSend)(p,picker);
-  });
-  return YES;
- }
  if([alert isKindOfClass:UIAlertController.class]){
   NSArray *actions=((UIAlertController*)alert).actions;     // built order: use saved, import new, cancel
   if(actions.count==3){
@@ -748,6 +739,16 @@ static BOOL openGalleryPickerDirect(id panel,id alert){
    if(handler){void(^run)(UIAlertAction*)=handler;dispatch_async(dispatch_get_main_queue(),^{run(importNew);});return YES;}
   }
  }
+ Class provider=NSClassFromString(@"AVSLocalDataProvider");
+ SEL hide=sel_registerName("hide"),shared=sel_registerName("shared"),picker=sel_registerName("_avs_dat_picker");
+ if(provider&&[panel respondsToSelector:hide]&&[provider respondsToSelector:shared]&&[provider instancesRespondToSelector:picker]){
+  ((void(*)(id,SEL))objc_msgSend)(panel,hide);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,300*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+   id p=((id(*)(id,SEL))objc_msgSend)(provider,shared);
+   if(p)((void(*)(id,SEL))objc_msgSend)(p,picker);
+  });
+  return YES;
+ }
  return NO;
 }
 static void notePanel(id panel);
@@ -755,6 +756,22 @@ static void presentAlertTopmostHook(id self,SEL cmd,id alert,id what){
  notePanel(self);
  if([what isKindOfClass:NSString.class]&&[what isEqualToString:@"gallery_saved"]&&openGalleryPickerDirect(self,alert))return;
  ((void(*)(id,SEL,id,id))originalPresentAlertTopmost)(self,cmd,alert,what);
+}
+// --- Gallery import: Live Photos ------------------------------------------------------------------
+// AVServicesd's importer asks canLoadObjectOfClass:PHLivePhoto first; for camera photos that says YES,
+// but loading then fails on iOS 18 ("No loader block available for type com.apple.live-photo-bundle")
+// and the importer has no fallback -> "Import incomplete". Answer NO for that one question from
+// AVServicesd only, so the photo takes the importer's normal public.image path (verified live).
+static IMP originalCanLoadObjectOfClass;
+static const void *avsImageBase;
+static BOOL canLoadObjectOfClassHook(id self,SEL cmd,Class cls){
+ BOOL result=((BOOL(*)(id,SEL,Class))originalCanLoadObjectOfClass)(self,cmd,cls);
+ if(!result||!avsImageBase)return result;
+ static Class livePhoto;if(!livePhoto)livePhoto=NSClassFromString(@"PHLivePhoto");
+ if(!livePhoto||cls!=livePhoto)return result;
+ Dl_info info;
+ if(dladdr(__builtin_return_address(0),&info)&&info.dli_fbase==avsImageBase)return NO;
+ return result;
 }
 // --- Gallery: repaint the floating bubble when the mode changes -----------------------------------
 static void refreshFloatingAvatar(void){
@@ -815,6 +832,11 @@ static void install(unsigned attempt){
    if(alertTopmost&&method_getNumberOfArguments(alertTopmost)==4&&!originalPresentAlertTopmost)originalPresentAlertTopmost=method_setImplementation(alertTopmost,(IMP)presentAlertTopmostHook);
    Method menuMode=panel?class_getInstanceMethod(panel,sel_registerName("setMenuMode:")):NULL;
    if(menuMode&&method_getNumberOfArguments(menuMode)==3&&!originalSetMenuMode)originalSetMenuMode=method_setImplementation(menuMode,(IMP)setMenuModeHook);
+   Class localData=NSClassFromString(@"AVSLocalDataProvider");
+   Method avsMethod=localData?class_getInstanceMethod(localData,sel_registerName("_avs_dat_picker")):NULL;
+   Dl_info avsInfo;if(avsMethod&&!avsImageBase&&dladdr((const void*)method_getImplementation(avsMethod),&avsInfo))avsImageBase=avsInfo.dli_fbase;
+   Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
+   if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
   Method website=class_getInstanceMethod(c,sel_registerName("openWebsite"));
   if(website&&method_getNumberOfArguments(website)==2)method_setImplementation(website,(IMP)openWebsite);

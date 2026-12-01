@@ -1,7 +1,7 @@
 name: Build steady-fps companion
 on:
   push:
-    branches: [steady-fps-4.0.28]
+    branches: [steady-fps-4.0.28, panel-4.0.29]
     paths: ['steady-fps/**', '.github/workflows/steady-fps.yml']
   workflow_dispatch:
 jobs:

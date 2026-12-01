@@ -119,8 +119,50 @@ static void FBEnsureTimer(void) {
     dispatch_resume(gTimer);
 }
 
+// --- Camera app: Night mode permanently off while FemBabe is installed --------------------------------
+// In Photo mode the Camera app switches to Night mode when the real sensor is dark (e.g. covered lens);
+// Night-mode preview processing makes injected frames stutter. Night mode is "low light" internally.
+// Each hook is installed only if the method exists with exactly the expected type encoding.
+static IMP gOrigSetDesiredLowLight, gOrigUserChangedNight, gOrigChangeToLowLight;
+static void FBSetDesiredLowLight(id self, SEL _cmd, unsigned long long mode) {
+    ((void (*)(id, SEL, unsigned long long))gOrigSetDesiredLowLight)(self, _cmd, 0);      // 0 = Off
+}
+static void FBUserChangedNight(id self, SEL _cmd, unsigned long long mode) {
+    ((void (*)(id, SEL, unsigned long long))gOrigUserChangedNight)(self, _cmd, 0);
+}
+static BOOL FBIsLowLightActive(id self, SEL _cmd) {
+    return NO;
+}
+static void FBChangeToLowLight(id self, SEL _cmd, long long mode) {
+    ((void (*)(id, SEL, long long))gOrigChangeToLowLight)(self, _cmd, 0);
+}
+static void FBReplace(Class cls, const char *name, const char *types, IMP imp, IMP *orig) {
+    if (!cls) return;
+    Method m = class_getInstanceMethod(cls, sel_registerName(name));
+    if (!m) return;
+    const char *t = method_getTypeEncoding(m);
+    if (!t || strcmp(t, types) != 0) return;
+    IMP previous = method_setImplementation(m, imp);
+    if (orig) *orig = previous;
+}
+static void FBInstallNightModeOff(void) {
+    static BOOL installed;
+    if (installed) return;
+    Class vf = NSClassFromString(@"CAMViewfinderViewController");
+    Class cc = NSClassFromString(@"CUCaptureController");
+    if (!vf) return;
+    installed = YES;
+    FBReplace(vf, "_setDesiredLowLightControlMode:", "v24@0:8Q16", (IMP)FBSetDesiredLowLight, &gOrigSetDesiredLowLight);
+    FBReplace(vf, "_handleUserChangedToNightMode:", "v24@0:8Q16", (IMP)FBUserChangedNight, &gOrigUserChangedNight);
+    FBReplace(vf, "_isLowLightActiveForCurrentSettings", "B16@0:8", (IMP)FBIsLowLightActive, NULL);
+    FBReplace(cc, "changeToLowLightMode:", "v24@0:8q16", (IMP)FBChangeToLowLight, &gOrigChangeToLowLight);
+    os_log(gLog, "FemBabeSteadyFPS: Night mode disabled in Camera");
+}
+
 static void FBStartRunning(id self, SEL _cmd) {
     ((void (*)(id, SEL))gOrigStartRunning)(self, _cmd);
+    if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.camera"])
+        dispatch_async(dispatch_get_main_queue(), ^{ FBInstallNightModeOff(); });
     __weak id weakSession = self;
     dispatch_async(gQueue, ^{
         id session = weakSession;
@@ -144,5 +186,10 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         gSaved = [NSMapTable weakToStrongObjectsMapTable];
         gLog = os_log_create("com.fembabe.steadyfps", "lock");
         gOrigStartRunning = method_setImplementation(method, (IMP)FBStartRunning);
+        if ([bundle.bundleIdentifier isEqualToString:@"com.apple.camera"]) {
+            FBInstallNightModeOff();
+            if (!NSClassFromString(@"CAMViewfinderViewController"))          // CameraUI not loaded yet: retry on main
+                dispatch_async(dispatch_get_main_queue(), ^{ FBInstallNightModeOff(); });
+        }
     }
 }
