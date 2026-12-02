@@ -11,7 +11,8 @@ static UIColor *purple(void){return [UIColor colorWithRed:139.0/255 green:76.0/2
 static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green:70.0/255 blue:232.0/255 alpha:1];}
 static UIColor *purpleHighlight(void){return [UIColor colorWithRed:127.0/255 green:66.0/255 blue:219.0/255 alpha:1];}
 static UIColor *panelSurface(void){return [UIColor colorWithRed:112.0/255 green:54.0/255 blue:201.0/255 alpha:1];}
-static UIColor *actionBlue(void){return [UIColor colorWithRed:34.0/255 green:83.0/255 blue:142.0/255 alpha:1];}
+// Selected / active bubbles (and Connected): lime green. Kept the old name; it is the "selected" fill.
+static UIColor *actionBlue(void){return [UIColor colorWithRed:69.0/255 green:168.0/255 blue:43.0/255 alpha:1];}
 // Unselected bubbles: light sky blue, deep enough for white bold text (~3:1).
 static UIColor *neutralButton(void){return [UIColor colorWithRed:66.0/255 green:150.0/255 blue:230.0/255 alpha:1];}
 // Logout / stop / reset: pink, white text stays readable (~3.9:1).
@@ -200,6 +201,7 @@ static void themeLayers(CALayer *layer,unsigned depth){
  for(CALayer *child in layer.sublayers)themeLayers(child,depth+1);
 }
 static char buttonFillKey;
+static BOOL isDisableButton(UIButton *button);
 static UIColor *buttonRoleFill(UIButton *button){
  UIColor *saved=objc_getAssociatedObject(button,&buttonFillKey);if(saved)return saved;
  UIColor *fill=neutralButton();CGFloat r=0,g=0,b=0,a=0;
@@ -212,6 +214,7 @@ static UIColor *buttonRoleFill(UIButton *button){
   if([s containsString:@"reset"]||[s containsString:@"stopvideo"]){fill=resetButton();break;}
   if([s containsString:@"zoom"]||[s containsString:@"pan"]||[s containsString:@"rotate"]||[s containsString:@"playvideo"]||[s containsString:@"connect"]||[s containsString:@"gallery"])fill=actionBlue();
  }
+ if(isDisableButton(button))fill=resetButton();
  objc_setAssociatedObject(button,&buttonFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);return fill;
 }
 static char fixedFillKey;   // buttons with a fixed colour and no outline (activation screen)
@@ -240,6 +243,18 @@ static BOOL isConnectButton(UIButton *button){
  objc_setAssociatedObject(button,&connectButtonKey,@(found),OBJC_ASSOCIATION_RETAIN_NONATOMIC);return found;
 }
 static Class persistentBase(id button){return objc_getAssociatedObject(button,&persistentClassKey);}
+static BOOL isDisableButton(UIButton *button){
+ NSString *t=(button.currentTitle?:button.currentAttributedTitle.string).lowercaseString;
+ return [t containsString:@"disable"];
+}
+// The native panel drops the outline (and fades Connected) on selected buttons; keep both on every button.
+static void keepOutline(UIButton *button){
+ if(objc_getAssociatedObject(button,&fixedFillKey))return;
+ CGColorRef outline=bubbleOutline().CGColor;
+ if(button.layer.borderWidth!=1)button.layer.borderWidth=1;
+ if(!CGColorEqualToColor(button.layer.borderColor,outline))button.layer.borderColor=outline;
+ if(isConnectButton(button)&&button.alpha<1)button.alpha=1;
+}
 static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
  if(![objc_getAssociatedObject(self,&persistentFillEnabledKey) boolValue]){
   ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,color);return;
@@ -255,15 +270,19 @@ static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
    else if(r>g*1.4&&r>b*1.25)fill=isConnectButton(self)?actionBlue():resetButton();
    else if(b>r*1.3&&b>g*1.15)fill=actionBlue();
   }
+  if(isDisableButton(self))fill=resetButton();
   objc_setAssociatedObject(self,&persistentFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  }
  ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,fill);
+ keepOutline(self);
+ __weak UIButton *weakSelf=self;
+ dispatch_async(dispatch_get_main_queue(),^{UIButton *b=weakSelf;if(b)keepOutline(b);});   // after the native update finishes
 }
 static void persistentTitle(id self,SEL cmd,NSString *title,UIControlState state){
  ((void(*)(id,SEL,id,UIControlState))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,brandText(title),state);
 }
 static void persistentTitleColor(id self,SEL cmd,UIColor *color,UIControlState state){
- UIColor *readable=state&UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor;
+ UIColor *readable=(state&UIControlStateDisabled)&&!isConnectButton(self)?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor;
  ((void(*)(id,SEL,id,UIControlState))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,readable,state);
 }
 static void persistentTint(id self,SEL cmd,UIColor *color){
@@ -286,6 +305,7 @@ static void persistentLayout(UIButton *self,SEL cmd){
   NSArray *colors=@[(id)fill.CGColor,(id)fill.CGColor];
   if(![((CAGradientLayer*)layer).colors isEqualToArray:colors])((CAGradientLayer*)layer).colors=colors;
  }
+ keepOutline(self);
  [CATransaction commit];
 }
 static void protectButtonUpdates(UIButton *button,BOOL fill){
