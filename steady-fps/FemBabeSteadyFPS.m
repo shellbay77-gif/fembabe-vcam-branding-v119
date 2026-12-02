@@ -163,8 +163,50 @@ static void FBReplace(Class cls, const char *name, const char *types, IMP imp, I
     IMP previous = method_setImplementation(m, imp);
     if (orig) *orig = previous;
 }
+// Night mode / low light treated as "not supported on this iPhone" (the path older iPhones take): the
+// Camera app then never shows the Night mode button, never configures low-light capture and never lets
+// the sensor slow down for it. Low Light Boost and auto low-light video (both lower the frame rate) off too.
+// Every return-NO hook ignores its arguments, so one IMP serves all BOOL getters below.
+static BOOL FBNo(id self, SEL _cmd) { return NO; }
+static IMP gOrigLowLightConfigInit, gOrigLowLightBoostInit;
+static id FBLowLightConfigInit(id self, SEL _cmd, BOOL enabled) {
+    return ((id (*)(id, SEL, BOOL))gOrigLowLightConfigInit)(self, _cmd, NO);
+}
+static id FBLowLightBoostInit(id self, SEL _cmd, BOOL enabled) {
+    return ((id (*)(id, SEL, BOOL))gOrigLowLightBoostInit)(self, _cmd, NO);
+}
+static BOOL gCapsInstalled, gCommandsInstalled, gPrefsInstalled;
+static void FBInstallLowLightUnsupported(void) {
+    Class caps = NSClassFromString(@"CAMCaptureCapabilities");
+    if (caps && !gCapsInstalled) {
+        gCapsInstalled = YES;
+        FBReplace(caps, "isLowLightSupported", "B16@0:8", (IMP)FBNo, NULL);
+        FBReplace(caps, "isBackLowLightSupported", "B16@0:8", (IMP)FBNo, NULL);
+        FBReplace(caps, "isFrontLowLightSupported", "B16@0:8", (IMP)FBNo, NULL);
+        FBReplace(caps, "isLowLightSupportedForMode:device:", "B32@0:8q16q24", (IMP)FBNo, NULL);
+        FBReplace(caps, "isLowLightSupportedForMode:device:zoomFactor:", "B40@0:8q16q24d32", (IMP)FBNo, NULL);
+        FBReplace(caps, "isNightModeWithDepthSupportedForMode:device:", "B32@0:8q16q24", (IMP)FBNo, NULL);
+        FBReplace(caps, "isAutoLowLightVideoSupported", "B16@0:8", (IMP)FBNo, NULL);
+        FBReplace(caps, "isAutoLowLightVideoSupportedForMode:videoConfiguration:videoEncodingBehavior:", "B40@0:8q16q24q32", (IMP)FBNo, NULL);
+    }
+    Class config = NSClassFromString(@"CAMLowLightConfigurationCommand");
+    Class boost = NSClassFromString(@"CAMLowLightBoostCommand");
+    if (config && boost && !gCommandsInstalled) {
+        gCommandsInstalled = YES;
+        FBReplace(config, "initWithLowLightEnabled:", "@20@0:8B16", (IMP)FBLowLightConfigInit, &gOrigLowLightConfigInit);
+        FBReplace(boost, "initWithLowLightBoostEnabled:", "@20@0:8B16", (IMP)FBLowLightBoostInit, &gOrigLowLightBoostInit);
+    }
+    Class prefs = NSClassFromString(@"CAMUserPreferences");
+    if (prefs && !gPrefsInstalled) {
+        gPrefsInstalled = YES;
+        FBReplace(prefs, "isLowLightVideoEnabled", "B16@0:8", (IMP)FBNo, NULL);
+        FBReplace(prefs, "actionModeLowLightEnabled", "B16@0:8", (IMP)FBNo, NULL);
+    }
+}
+
 static BOOL gNightInstalled;
 static void FBInstallNightModeOff(void) {
+    FBInstallLowLightUnsupported();
     BOOL installed = gNightInstalled;
     if (installed) return;
     Class vf = NSClassFromString(@"CAMViewfinderViewController");
@@ -174,13 +216,16 @@ static void FBInstallNightModeOff(void) {
     FBReplace(vf, "_setDesiredLowLightControlMode:", "v24@0:8Q16", (IMP)FBSetDesiredLowLight, &gOrigSetDesiredLowLight);
     FBReplace(vf, "_handleUserChangedToNightMode:", "v24@0:8Q16", (IMP)FBUserChangedNight, &gOrigUserChangedNight);
     FBReplace(vf, "_isLowLightActiveForCurrentSettings", "B16@0:8", (IMP)FBIsLowLightActive, NULL);
+    FBReplace(vf, "_shouldShowLowLightControlForGraphConfiguration:", "B24@0:8@16", (IMP)FBNo, NULL);
+    FBReplace(vf, "_shouldEnableLowLightControl", "B16@0:8", (IMP)FBNo, NULL);
+    FBReplace(vf, "_isNightModePortraitAvailableForMode:device:zoomFactor:", "B40@0:8q16q24d32", (IMP)FBNo, NULL);
     FBReplace(cc, "changeToLowLightMode:", "v24@0:8q16", (IMP)FBChangeToLowLight, &gOrigChangeToLowLight);
     os_log(gLog, "FemBabeSteadyFPS: Night mode disabled in Camera");
 }
 
 // Install as soon as the Camera UI code is loaded (before the app restores its Night-mode setting).
 static void FBImageAdded(const struct mach_header *mh, intptr_t slide) {
-    if (!gNightInstalled) FBInstallNightModeOff();
+    if (!gNightInstalled || !gCapsInstalled || !gCommandsInstalled || !gPrefsInstalled) FBInstallNightModeOff();
 }
 
 static void FBStartRunning(id self, SEL _cmd) {
@@ -212,7 +257,7 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         gOrigStartRunning = method_setImplementation(method, (IMP)FBStartRunning);
         if ([bundle.bundleIdentifier isEqualToString:@"com.apple.camera"]) {
             FBInstallNightModeOff();
-            if (!gNightInstalled) {
+            if (!gNightInstalled || !gCapsInstalled || !gCommandsInstalled || !gPrefsInstalled) {
                 _dyld_register_func_for_add_image(FBImageAdded);              // as soon as CameraUI is loaded
                 dispatch_async(dispatch_get_main_queue(), ^{ FBInstallNightModeOff(); });
             }
