@@ -913,6 +913,34 @@ static void footerVoid(id self,SEL cmd,UIView *content,double y,double width){
 static double footerDouble(id self,SEL cmd,UIView *content,double y,double width){
  double next=((double(*)(id,SEL,id,double,double))originalFooterDouble)(self,cmd,content,y,width);brandFooter(content);return next;
 }
+static NSString *legacyFree(NSString *text){
+ if(![text isKindOfClass:NSString.class]||text.length<4)return text;
+ if([text rangeOfString:@"vcam" options:NSCaseInsensitiveSearch].location==NSNotFound)return text;
+ NSString *legacy=[@"lord" stringByAppendingString:@"vcam"];
+ for(NSString *prefix in @[@"https://www.",@"https://",@"http://www.",@"http://",@"www.",@""]){
+  NSString *host=[NSString stringWithFormat:@"%@%@.com",prefix,legacy];
+  text=[text stringByReplacingOccurrencesOfString:host withString:([prefix hasPrefix:@"http"]?@"https://v.fembabe.org":@"v.fembabe.org") options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
+ }
+ return [text stringByReplacingOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
+}
+static NSAttributedString *legacyFreeAttributed(NSAttributedString *text){
+ if(![text isKindOfClass:NSAttributedString.class])return text;
+ NSString *clean=legacyFree(text.string);if(clean==text.string||[clean isEqualToString:text.string])return text;
+ NSMutableAttributedString *m=[text mutableCopy];[m replaceCharactersInRange:NSMakeRange(0,m.length) withString:clean];return m;
+}
+static IMP origLabelText,origLabelAttr,origButtonTitle,origButtonAttr;
+static void labelSetText(UILabel *self,SEL cmd,NSString *t){((void(*)(id,SEL,id))origLabelText)(self,cmd,legacyFree(t));}
+static void labelSetAttr(UILabel *self,SEL cmd,NSAttributedString *t){((void(*)(id,SEL,id))origLabelAttr)(self,cmd,legacyFreeAttributed(t));}
+static void buttonSetTitle(UIButton *self,SEL cmd,NSString *t,UIControlState st){((void(*)(id,SEL,id,UIControlState))origButtonTitle)(self,cmd,legacyFree(t),st);}
+static void buttonSetAttr(UIButton *self,SEL cmd,NSAttributedString *t,UIControlState st){((void(*)(id,SEL,id,UIControlState))origButtonAttr)(self,cmd,legacyFreeAttributed(t),st);}
+static void installLegacyTextFilter(void){
+ static BOOL done;if(done)return;done=YES;
+ Method m;
+ if((m=class_getInstanceMethod(UILabel.class,@selector(setText:))))origLabelText=method_setImplementation(m,(IMP)labelSetText);
+ if((m=class_getInstanceMethod(UILabel.class,@selector(setAttributedText:))))origLabelAttr=method_setImplementation(m,(IMP)labelSetAttr);
+ if((m=class_getInstanceMethod(UIButton.class,@selector(setTitle:forState:))))origButtonTitle=method_setImplementation(m,(IMP)buttonSetTitle);
+ if((m=class_getInstanceMethod(UIButton.class,@selector(setAttributedTitle:forState:))))origButtonAttr=method_setImplementation(m,(IMP)buttonSetAttr);
+}
 static void installFooterHook(Class cls){
  if(!cls)return;
  Method m=class_getInstanceMethod(cls,sel_registerName("addVersionFooterToContent:atY:innerWidth:"));if(!m)return;
@@ -988,6 +1016,7 @@ static void install(unsigned attempt){
  if(attempt<40)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC/4),dispatch_get_main_queue(),^{install(attempt+1);});
 }
 __attribute__((constructor))static void init(){
+ installLegacyTextFilter();
  // Install interception synchronously; view/image work still occurs on UIKit's
  // main-thread creation path, never here during image loading.
  installFloatingFirstFrame();install(0);
