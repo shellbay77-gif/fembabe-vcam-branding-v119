@@ -12,8 +12,10 @@ static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green
 static UIColor *purpleHighlight(void){return [UIColor colorWithRed:127.0/255 green:66.0/255 blue:219.0/255 alpha:1];}
 static UIColor *panelSurface(void){return [UIColor colorWithRed:112.0/255 green:54.0/255 blue:201.0/255 alpha:1];}
 static UIColor *actionBlue(void){return [UIColor colorWithRed:34.0/255 green:83.0/255 blue:142.0/255 alpha:1];}
-static UIColor *neutralButton(void){return [UIColor colorWithRed:65.0/255 green:66.0/255 blue:77.0/255 alpha:1];}
-static UIColor *resetButton(void){return [UIColor colorWithRed:122.0/255 green:53.0/255 blue:61.0/255 alpha:1];}
+// Unselected bubbles: light sky blue, deep enough for white bold text (~3:1).
+static UIColor *neutralButton(void){return [UIColor colorWithRed:66.0/255 green:150.0/255 blue:230.0/255 alpha:1];}
+// Logout / stop / reset: pink, white text stays readable (~3.9:1).
+static UIColor *resetButton(void){return [UIColor colorWithRed:214.0/255 green:82.0/255 blue:140.0/255 alpha:1];}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
 // Floating bubble fill while Gallery mode is active (light blue instead of purple).
 static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:178.0/255 blue:245.0/255 alpha:1];}
