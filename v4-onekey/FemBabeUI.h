@@ -12,13 +12,13 @@ static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green
 static UIColor *purpleHighlight(void){return [UIColor colorWithRed:127.0/255 green:66.0/255 blue:219.0/255 alpha:1];}
 static UIColor *panelSurface(void){return [UIColor colorWithRed:112.0/255 green:54.0/255 blue:201.0/255 alpha:1];}
 // Selected / active bubbles (and Connected): lime green. Kept the old name; it is the "selected" fill.
-static UIColor *actionBlue(void){return [UIColor colorWithRed:69.0/255 green:168.0/255 blue:43.0/255 alpha:1];}
+static UIColor *actionBlue(void){return [UIColor colorWithRed:96.0/255 green:196.0/255 blue:56.0/255 alpha:1];}
 // Unselected bubbles: light sky blue, deep enough for white bold text (~3:1).
 static UIColor *neutralButton(void){return [UIColor colorWithRed:66.0/255 green:150.0/255 blue:230.0/255 alpha:1];}
 // Logout / stop / reset: pink, white text stays readable (~3.9:1).
 static UIColor *resetButton(void){return [UIColor colorWithRed:214.0/255 green:82.0/255 blue:140.0/255 alpha:1];}
 // "Open FemBabe bot": lime green, white text stays readable (~3:1).
-static UIColor *limeButton(void){return [UIColor colorWithRed:69.0/255 green:168.0/255 blue:43.0/255 alpha:1];}
+static UIColor *limeButton(void){return actionBlue();}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
 // Floating bubble fill while Gallery mode is active (light blue instead of purple).
 static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:178.0/255 blue:245.0/255 alpha:1];}
@@ -231,7 +231,11 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
   [readable addAttribute:NSForegroundColorAttributeName value:(state.unsignedIntegerValue==UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor) range:NSMakeRange(0,readable.length)];
   [button setAttributedTitle:readable forState:state.unsignedIntegerValue];
  }}
- button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=fixed?0:1;
+ button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1;
+ // Lighter lime: a soft shadow keeps the white title readable.
+ BOOL lime=CGColorEqualToColor(fill.CGColor,actionBlue().CGColor);
+ button.titleLabel.layer.shadowColor=UIColor.blackColor.CGColor;button.titleLabel.layer.shadowOffset=CGSizeMake(0,1);
+ button.titleLabel.layer.shadowRadius=1.5;button.titleLabel.layer.shadowOpacity=lime?0.35:0;
  for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)fill.CGColor,(id)fill.CGColor];
 }
 // Native state updates repaint controls without calling the menu's show method.
@@ -273,7 +277,6 @@ static BOOL isDisableButton(UIButton *button){
 }
 // The native panel drops the outline (and fades Connected) on selected buttons; keep both on every button.
 static void keepOutline(UIButton *button){
- if(objc_getAssociatedObject(button,&fixedFillKey))return;
  CGColorRef outline=bubbleOutline().CGColor;
  if(button.layer.borderWidth!=1)button.layer.borderWidth=1;
  if(!CGColorEqualToColor(button.layer.borderColor,outline))button.layer.borderColor=outline;
@@ -585,11 +588,11 @@ static void layoutActivationButtons(id owner){
   button.contentEdgeInsets=UIEdgeInsetsZero;button.titleEdgeInsets=UIEdgeInsetsZero;
   button.titleLabel.textAlignment=NSTextAlignmentCenter;
   button.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-  // Activate key: light blue; Open FemBabe bot: lime green; both without the outline.
-  UIColor *fill=button==activate?neutralButton():limeButton();
+  // Activate key: lime green; Open FemBabe bot: light blue; both with the light blue outline.
+  UIColor *fill=button==activate?limeButton():neutralButton();
   objc_setAssociatedObject(button,&fixedFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   applyButtonFill(button,fill);
-  button.layer.cornerRadius=22;button.layer.borderWidth=0;button.clipsToBounds=YES;
+  button.layer.cornerRadius=22;button.layer.borderWidth=1;button.layer.borderColor=bubbleOutline().CGColor;button.clipsToBounds=YES;
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
   [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
   [button setTitle:button==activate?@"Activate key":@"Open FemBabe bot" forState:UIControlStateNormal];
