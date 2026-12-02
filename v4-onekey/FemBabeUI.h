@@ -26,6 +26,7 @@ static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:
 // Never call +[AVSPreferencePanel shared] from painting code (it could create the panel during the
 // overlay's own setup); use the panel instance seen by our hooks, and the floating button last painted.
 static void lockHidden(UIView *view);
+static void queueOutline(UIButton *button);
 static __weak id seenPanel;
 static __weak UIButton *seenFloatingButton;
 static void notePanel(id panel);
@@ -303,8 +304,7 @@ static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
  }
  ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,fill);
  keepOutline(self);
- __weak UIButton *weakSelf=self;
- dispatch_async(dispatch_get_main_queue(),^{UIButton *b=weakSelf;if(b)keepOutline(b);});   // after the native update finishes
+ queueOutline(self);   // again just before the frame is committed, after the native update finishes
 }
 static void persistentTitle(id self,SEL cmd,NSString *title,UIControlState state){
  ((void(*)(id,SEL,id,UIControlState))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,brandText(title),state);
@@ -560,13 +560,29 @@ static void themeOwnedWindows(id self){
    UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
  objc_setAssociatedObject(self,&themeRefreshingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+static NSHashTable *preCommitOwners,*preCommitButtons;
+static void themeOwnedWindows(id self);
+static void keepOutline(UIButton *button);
+static void preCommitFlush(CFRunLoopObserverRef observer,CFRunLoopActivity activity,void *info){
+ if(preCommitButtons.count){NSArray *buttons=preCommitButtons.allObjects;[preCommitButtons removeAllObjects];for(UIButton *b in buttons)keepOutline(b);}
+ if(preCommitOwners.count){NSArray *owners=preCommitOwners.allObjects;[preCommitOwners removeAllObjects];
+  for(id owner in owners){objc_setAssociatedObject(owner,&themeQueuedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);themeOwnedWindows(owner);}}
+}
+static void ensurePreCommitObserver(void){
+ static CFRunLoopObserverRef observer;if(observer)return;
+ preCommitOwners=[NSHashTable weakObjectsHashTable];preCommitButtons=[NSHashTable weakObjectsHashTable];
+ observer=CFRunLoopObserverCreate(NULL,kCFRunLoopBeforeWaiting|kCFRunLoopExit,YES,1999000,preCommitFlush,NULL);
+ CFRunLoopAddObserver(CFRunLoopGetMain(),observer,kCFRunLoopCommonModes);
+}
+static void queueOutline(UIButton *button){
+ if(![NSThread isMainThread]){__weak UIButton *w=button;dispatch_async(dispatch_get_main_queue(),^{UIButton *b=w;if(b)keepOutline(b);});return;}
+ ensurePreCommitObserver();[preCommitButtons addObject:button];
+}
 static void queueThemeRefresh(id owner){
- if([objc_getAssociatedObject(owner,&themeQueuedKey) boolValue]||[objc_getAssociatedObject(owner,&themeRefreshingKey) boolValue])return;
+ if(!owner||[objc_getAssociatedObject(owner,&themeQueuedKey) boolValue]||[objc_getAssociatedObject(owner,&themeRefreshingKey) boolValue])return;
+ if(![NSThread isMainThread]){dispatch_async(dispatch_get_main_queue(),^{queueThemeRefresh(owner);});return;}
  objc_setAssociatedObject(owner,&themeQueuedKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
- dispatch_async(dispatch_get_main_queue(),^{
-  objc_setAssociatedObject(owner,&themeQueuedKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  themeOwnedWindows(owner);
- });
+ ensurePreCommitObserver();[preCommitOwners addObject:owner];
 }
 static void layoutActivationButtons(id owner){
  if(![owner respondsToSelector:sel_registerName("currentMode")]||integerValue(owner,"currentMode")!=0)return;
@@ -874,9 +890,12 @@ static void notePanel(id panel){
 // Version footer (website link): brand its text synchronously as it is built, so the legacy text is
 // never drawn. Supports both a void and a CGFloat (next y) return.
 static IMP originalFooterVoid,originalFooterDouble;
-static void brandFooter(UIView *content){
- if(![content isKindOfClass:UIView.class])return;
+static void brandFooterDepth(UIView *content,unsigned depth);
+static void brandFooter(UIView *content){brandFooterDepth(content,0);}
+static void brandFooterDepth(UIView *content,unsigned depth){
+ if(![content isKindOfClass:UIView.class]||depth>4)return;
  for(UIView *v in content.subviews){
+  if(![v isKindOfClass:UIButton.class]&&![v isKindOfClass:UILabel.class]){brandFooterDepth(v,depth+1);continue;}
   if([v isKindOfClass:UIButton.class]){UIButton *b=(id)v;
    for(NSNumber *state in @[@0,@1,@2,@4]){UIControlState st=state.unsignedIntegerValue;
     NSString *t=[b titleForState:st];NSString *n=brandText(t);if(t&&![n isEqualToString:t])[b setTitle:n forState:st];
@@ -904,6 +923,7 @@ static void installFooterHook(Class cls){
 static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
  ((void(*)(id,SEL,NSInteger))originalSetMenuMode)(self,cmd,mode);
  notePanel(self);
+ queueThemeRefresh(self);
  for(UIButton *b in modeButtons.allObjects){UIColor *fill=modeFill(b);if(!fill)continue;
   objc_setAssociatedObject(b,&persistentFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   objc_setAssociatedObject(b,&persistentBusyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
