@@ -12,7 +12,7 @@ static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green
 static UIColor *purpleHighlight(void){return [UIColor colorWithRed:127.0/255 green:66.0/255 blue:219.0/255 alpha:1];}
 static UIColor *panelSurface(void){return [UIColor colorWithRed:112.0/255 green:54.0/255 blue:201.0/255 alpha:1];}
 // Selected / active bubbles (and Connected): lime green. Kept the old name; it is the "selected" fill.
-static UIColor *actionBlue(void){return [UIColor colorWithRed:96.0/255 green:196.0/255 blue:56.0/255 alpha:1];}
+static UIColor *actionBlue(void){return UIColor.systemGreenColor;}   // same green as the iOS toggle switches
 // Unselected bubbles: light sky blue, deep enough for white bold text (~3:1).
 static UIColor *neutralButton(void){return [UIColor colorWithRed:66.0/255 green:150.0/255 blue:230.0/255 alpha:1];}
 // Logout / stop / reset: pink, white text stays readable (~3.9:1).
