@@ -232,10 +232,10 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
   [button setAttributedTitle:readable forState:state.unsignedIntegerValue];
  }}
  button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1;
- // Lighter lime: a soft shadow keeps the white title readable.
- BOOL lime=CGColorEqualToColor(fill.CGColor,actionBlue().CGColor);
+ // No title shadow (removed at user request); clears any shadow set by 4.0.38.
+
  button.titleLabel.layer.shadowColor=UIColor.blackColor.CGColor;button.titleLabel.layer.shadowOffset=CGSizeMake(0,1);
- button.titleLabel.layer.shadowRadius=1.5;button.titleLabel.layer.shadowOpacity=lime?0.35:0;
+ button.titleLabel.layer.shadowRadius=1.5;button.titleLabel.layer.shadowOpacity=0;
  for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)fill.CGColor,(id)fill.CGColor];
 }
 // Native state updates repaint controls without calling the menu's show method.
