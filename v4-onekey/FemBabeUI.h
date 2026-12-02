@@ -16,6 +16,8 @@ static UIColor *actionBlue(void){return [UIColor colorWithRed:34.0/255 green:83.
 static UIColor *neutralButton(void){return [UIColor colorWithRed:66.0/255 green:150.0/255 blue:230.0/255 alpha:1];}
 // Logout / stop / reset: pink, white text stays readable (~3.9:1).
 static UIColor *resetButton(void){return [UIColor colorWithRed:214.0/255 green:82.0/255 blue:140.0/255 alpha:1];}
+// "Open FemBabe bot": lime green, white text stays readable (~3:1).
+static UIColor *limeButton(void){return [UIColor colorWithRed:69.0/255 green:168.0/255 blue:43.0/255 alpha:1];}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
 // Floating bubble fill while Gallery mode is active (light blue instead of purple).
 static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:178.0/255 blue:245.0/255 alpha:1];}
@@ -212,7 +214,9 @@ static UIColor *buttonRoleFill(UIButton *button){
  }
  objc_setAssociatedObject(button,&buttonFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);return fill;
 }
+static char fixedFillKey;   // buttons with a fixed colour and no outline (activation screen)
 static void applyButtonFill(UIButton *button,UIColor *fill){
+ UIColor *fixed=objc_getAssociatedObject(button,&fixedFillKey);if(fixed)fill=fixed;
  button.backgroundColor=fill;button.tintColor=UIColor.whiteColor;
  [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
  [button setTitleColor:[UIColor colorWithWhite:0.78 alpha:1] forState:UIControlStateDisabled];
@@ -221,7 +225,7 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
   [readable addAttribute:NSForegroundColorAttributeName value:(state.unsignedIntegerValue==UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor) range:NSMakeRange(0,readable.length)];
   [button setAttributedTitle:readable forState:state.unsignedIntegerValue];
  }}
- button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1;
+ button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=fixed?0:1;
  for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class])((CAGradientLayer*)layer).colors=@[(id)fill.CGColor,(id)fill.CGColor];
 }
 // Native state updates repaint controls without calling the menu's show method.
@@ -240,6 +244,8 @@ static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
  if(![objc_getAssociatedObject(self,&persistentFillEnabledKey) boolValue]){
   ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,color);return;
  }
+ UIColor *fixed=objc_getAssociatedObject(self,&fixedFillKey);
+ if(fixed){((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,fixed);return;}
  UIColor *fill=objc_getAssociatedObject(self,&persistentFillKey)?:neutralButton();
  if(![objc_getAssociatedObject(self,&persistentBusyKey) boolValue]){
   CGFloat r=0,g=0,b=0,a=0;
@@ -534,9 +540,11 @@ static void layoutActivationButtons(id owner){
   button.contentEdgeInsets=UIEdgeInsetsZero;button.titleEdgeInsets=UIEdgeInsetsZero;
   button.titleLabel.textAlignment=NSTextAlignmentCenter;
   button.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-  applyButtonFill(button,button==activate?actionBlue():neutralButton());
-  button.layer.cornerRadius=22;button.layer.borderWidth=1;
-  button.layer.borderColor=bubbleOutline().CGColor;button.clipsToBounds=YES;
+  // Activate key: light blue; Open FemBabe bot: lime green; both without the outline.
+  UIColor *fill=button==activate?neutralButton():limeButton();
+  objc_setAssociatedObject(button,&fixedFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  applyButtonFill(button,fill);
+  button.layer.cornerRadius=22;button.layer.borderWidth=0;button.clipsToBounds=YES;
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
   [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
   [button setTitle:button==activate?@"Activate key":@"Open FemBabe bot" forState:UIControlStateNormal];
