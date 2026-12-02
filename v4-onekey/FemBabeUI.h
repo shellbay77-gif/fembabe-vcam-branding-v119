@@ -12,7 +12,7 @@ static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green
 static UIColor *purpleHighlight(void){return [UIColor colorWithRed:127.0/255 green:66.0/255 blue:219.0/255 alpha:1];}
 static UIColor *panelSurface(void){return [UIColor colorWithRed:112.0/255 green:54.0/255 blue:201.0/255 alpha:1];}
 // Selected / active bubbles (and Connected): lime green. Kept the old name; it is the "selected" fill.
-static UIColor *actionBlue(void){return [UIColor colorWithRed:25.0/255 green:201.0/255 blue:63.0/255 alpha:1];}   // neon green: more saturated, slightly darker than the iOS switch green
+static UIColor *actionBlue(void){return [UIColor colorWithRed:31.0/255 green:230.0/255 blue:72.0/255 alpha:1];}   // bright neon green
 // Unselected bubbles: light sky blue, deep enough for white bold text (~3:1).
 static UIColor *neutralButton(void){return [UIColor colorWithRed:66.0/255 green:150.0/255 blue:230.0/255 alpha:1];}
 // Logout / stop / reset: pink, white text stays readable (~3.9:1).
@@ -377,17 +377,22 @@ static void themeView(UIView *v){
      if([versionText hasPrefix:@"v4.0."]&&versionText.length<16){
       protectStatusLabel(label);
        label.attributedText=nil;label.text=@"v4.0.27";old=label.text;
-     CGRect frame=label.frame;CGFloat right=label.superview.bounds.size.width-16;
-     // Footer website occupies the same row. Reserve both fields rather than
-     // widening the version over the adjacent link.
+     CGRect frame=label.frame;CGFloat parentWidth=label.superview.bounds.size.width;
+     // Version and website sit together, centred as one group with a small gap (not pushed to the edges).
+     CGFloat versionWidth=ceil([label sizeThatFits:CGSizeMake(200,frame.size.height)].width)+2;
+     frame.size.width=versionWidth;frame.origin.x=(parentWidth-versionWidth)/2;
      for(UIView *sibling in label.superview.subviews)if([sibling isKindOfClass:UIButton.class]){
       UIButton *link=(id)sibling;NSString *text=[link titleForState:UIControlStateNormal];
       if([text containsString:@"v.fembabe.org"]&&fabs(CGRectGetMidY(link.frame)-CGRectGetMidY(frame))<18){
-       CGRect linkFrame=link.frame;linkFrame.origin.x=MAX(100,right-linkFrame.size.width);link.frame=linkFrame;
-       frame.origin.x=16;right=CGRectGetMinX(linkFrame)-12;break;
+       CGRect linkFrame=link.frame;
+       CGFloat linkWidth=ceil([link.titleLabel sizeThatFits:CGSizeMake(260,linkFrame.size.height)].width)+4;
+       CGFloat gap=12,total=versionWidth+gap+linkWidth,start=MAX(8,(parentWidth-total)/2);
+       frame.origin.x=start;
+       linkFrame.size.width=linkWidth;linkFrame.origin.x=start+versionWidth+gap;
+       link.contentHorizontalAlignment=UIControlContentHorizontalAlignmentLeft;link.frame=linkFrame;break;
       }
      }
-     frame.size.width=MIN(MAX(frame.size.width,72),MAX(0,right-frame.origin.x));label.frame=frame;
+     label.frame=frame;
      label.numberOfLines=1;label.adjustsFontSizeToFitWidth=YES;label.minimumScaleFactor=0.7;
      label.lineBreakMode=NSLineBreakByClipping;
     }
