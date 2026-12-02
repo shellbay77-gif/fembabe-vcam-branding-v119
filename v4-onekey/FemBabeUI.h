@@ -672,16 +672,19 @@ static NSString *readableCustomerError(id self,SEL cmd,NSString *message){
 }
 static void installErrorMappers(void){
   static BOOL installed;if(installed)return;installed=YES;
- unsigned count=0;Class *classes=objc_copyClassList(&count);
+ // Only FemBabe's own image: objc_copyClassList walked (and realized) every class in SpringBoard.
+ Class presentation=NSClassFromString(@"AVSPresentationController");
+ const char *image=presentation?class_getImageName(presentation):NULL;
+ unsigned count=0;const char **names=image?objc_copyClassNamesForImage(image,&count):NULL;
  for(unsigned i=0;i<count&&errorMapperCount<8;i++){
-  Class c=classes[i];if(![NSStringFromClass(c) hasPrefix:@"AVS"])continue;
+  Class c=objc_getClass(names[i]);if(!c||strncmp(names[i],"AVS",3)!=0)continue;
   for(unsigned kind=0;kind<2;kind++){
    Class target=kind?object_getClass(c):c;unsigned n=0;Method *methods=class_copyMethodList(target,&n);
    for(unsigned j=0;j<n;j++)if(method_getName(methods[j])==sel_registerName("readableErrorMessage:")&&method_getNumberOfArguments(methods[j])==3){
     if(errorMapperCount<8)errorMappers[errorMapperCount++]=(ErrorMapper){target,method_setImplementation(methods[j],(IMP)readableCustomerError)};break;
    }free(methods);
   }
- }free(classes);
+ }free(names);
 }
 static IMP originalShowError;
 static void cleanError(id self,SEL cmd,NSString *message){
@@ -795,8 +798,8 @@ static void install(unsigned attempt){
  Method m=c?class_getInstanceMethod(c,sel_registerName("buildAndShow")):NULL;
  Method l=c?class_getInstanceMethod(c,sel_registerName("handleLogin")):NULL;
   if(m&&l){original=method_setImplementation(m,(IMP)build);originalLogin=method_setImplementation(l,(IMP)login);
-    // Runtime-wide class enumeration is not required to draw the first frame.
-    dispatch_async(dispatch_get_main_queue(),^{installErrorMappers();});
+    // Error mappers are installed lazily by login(); scanning classes here blocked SpringBoard's main
+    // thread while the home screen was being built after a respring.
    Method error=class_getInstanceMethod(c,sel_registerName("showError:"));if(error)originalShowError=method_setImplementation(error,(IMP)cleanError);
    Method ex=class_getInstanceMethod(c,sel_registerName("_avs_pres_showExp"));
    Method wallet=class_getInstanceMethod(c,sel_registerName("showWallet"));
