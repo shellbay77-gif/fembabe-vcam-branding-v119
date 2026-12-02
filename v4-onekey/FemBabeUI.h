@@ -12,7 +12,7 @@ static UIColor *purpleSurface(void){return [UIColor colorWithRed:132.0/255 green
 static UIColor *purpleHighlight(void){return [UIColor colorWithRed:127.0/255 green:66.0/255 blue:219.0/255 alpha:1];}
 static UIColor *panelSurface(void){return [UIColor colorWithRed:112.0/255 green:54.0/255 blue:201.0/255 alpha:1];}
 // Selected / active bubbles (and Connected): lime green. Kept the old name; it is the "selected" fill.
-static UIColor *actionBlue(void){return [UIColor colorWithRed:31.0/255 green:230.0/255 blue:72.0/255 alpha:1];}   // bright neon green
+static UIColor *actionBlue(void){return [UIColor colorWithDisplayP3Red:0.16 green:0.92 blue:0.27 alpha:1];}   // neon green in Display P3 (wide colour): more vivid than any standard green on iPhone
 // Unselected bubbles: light sky blue, deep enough for white bold text (~3:1).
 static UIColor *neutralButton(void){return [UIColor colorWithRed:66.0/255 green:150.0/255 blue:230.0/255 alpha:1];}
 // Logout / stop / reset: pink, white text stays readable (~3.9:1).
