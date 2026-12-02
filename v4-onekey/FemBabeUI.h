@@ -25,6 +25,7 @@ static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:
 // Native AVSPreferencePanel.menuMode: 1 = USB (isUSBMode), 2 = Gallery (switchToGallery).
 // Never call +[AVSPreferencePanel shared] from painting code (it could create the panel during the
 // overlay's own setup); use the panel instance seen by our hooks, and the floating button last painted.
+static void lockHidden(UIView *view);
 static __weak id seenPanel;
 static __weak UIButton *seenFloatingButton;
 static void notePanel(id panel);
@@ -202,7 +203,9 @@ static void themeLayers(CALayer *layer,unsigned depth){
 }
 static char buttonFillKey;
 static BOOL isDisableButton(UIButton *button);
+static UIColor *modeFill(UIButton *button);
 static UIColor *buttonRoleFill(UIButton *button){
+ UIColor *mode=modeFill(button);if(mode)return mode;
  UIColor *saved=objc_getAssociatedObject(button,&buttonFillKey);if(saved)return saved;
  UIColor *fill=neutralButton();CGFloat r=0,g=0,b=0,a=0;
  if([button.backgroundColor getRed:&r green:&g blue:&b alpha:&a]){
@@ -243,6 +246,27 @@ static BOOL isConnectButton(UIButton *button){
  objc_setAssociatedObject(button,&connectButtonKey,@(found),OBJC_ASSOCIATION_RETAIN_NONATOMIC);return found;
 }
 static Class persistentBase(id button){return objc_getAssociatedObject(button,&persistentClassKey);}
+// Stream / USB / Gallery: colour comes from the panel's menuMode (1 = USB, 2 = Gallery, else Stream),
+// never from a remembered colour, so tapping a mode always turns that one lime and the others light blue.
+static NSHashTable *modeButtons;
+static NSInteger modeIndexForButton(UIButton *button){
+ NSString *t=(button.currentTitle?:button.currentAttributedTitle.string).lowercaseString;
+ if(!t.length||t.length>24)return -1;
+ if([t containsString:@"gallery"])return 2;
+ if([t containsString:@"usb"])return 1;
+ if([t containsString:@"stream"])return 0;
+ return -1;
+}
+static UIColor *modeFill(UIButton *button){
+ NSInteger index=modeIndexForButton(button);if(index<0)return nil;
+ if(!modeButtons)modeButtons=[NSHashTable weakObjectsHashTable];
+ [modeButtons addObject:button];
+ id panel=seenPanel;SEL sel=sel_registerName("menuMode");
+ if(!panel||![panel respondsToSelector:sel])return nil;
+ NSInteger mode=((NSInteger(*)(id,SEL))objc_msgSend)(panel,sel);
+ NSInteger current=(mode==1||mode==2)?mode:0;
+ return index==current?actionBlue():neutralButton();
+}
 static BOOL isDisableButton(UIButton *button){
  NSString *t=(button.currentTitle?:button.currentAttributedTitle.string).lowercaseString;
  return [t containsString:@"disable"];
@@ -271,6 +295,7 @@ static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
    else if(b>r*1.3&&b>g*1.15)fill=actionBlue();
   }
   if(isDisableButton(self))fill=resetButton();
+  UIColor *mode=modeFill(self);if(mode)fill=mode;
   objc_setAssociatedObject(self,&persistentFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
  }
  ((void(*)(id,SEL,id))class_getMethodImplementation(persistentBase(self),cmd))(self,cmd,fill);
@@ -408,7 +433,7 @@ static void themeView(UIView *v){
      CGFloat red=0,green=0,blue=0,alpha=0;
      BOOL swatch=w<=30&&h<=30&&[b.backgroundColor getRed:&red green:&green blue:&blue alpha:&alpha]&&alpha>=0.99&&(green>0.8||blue>0.8)&&red<0.15;
       if(w>=28&&h>=27&&!swatch){
-       UIColor *fill=objc_getAssociatedObject(b,&persistentFillKey)?:buttonRoleFill(b);
+       UIColor *fill=modeFill(b)?:objc_getAssociatedObject(b,&persistentFillKey)?:buttonRoleFill(b);
        objc_setAssociatedObject(b,&persistentBusyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
        applyButtonFill(b,fill);protectButtonUpdates(b,YES);
        objc_setAssociatedObject(b,&persistentBusyKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -528,7 +553,7 @@ static void themeOwnedWindows(id self){
   if(!surface.window||![visited containsObject:surface.window])themeView(surface);
  }
  protectStatusLabel(get(self,"_avs_cfg_statusLabel"));
- UIView *wallet=get(self,"walletButton");if([wallet isKindOfClass:UIView.class])wallet.hidden=YES;
+ lockHidden(get(self,"walletButton"));
    UIButton *floating=get(self,"floatingButton");if([floating isKindOfClass:UIButton.class]){avatarButton(floating);}
  objc_setAssociatedObject(self,&themeRefreshingKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -574,8 +599,34 @@ static void layoutActivationButtons(id owner){
   frame.origin.y=CGRectGetMaxY(activate.frame)+10;frame.size.height=MAX(32,MIN(54,CGRectGetMinY(bot.frame)-frame.origin.y-8));message.frame=frame;}
 }
 static void themeNoArgs(id self,SEL cmd){IMP imp=savedThemeIMP(self,cmd);if(imp)((void(*)(id,SEL))imp)(self,cmd);notePanel(self);themeOwnedWindows(self);}
+// The wallet/balance button is hidden in FemBabe. Hiding it after the native draw let it flash for a
+// frame (and the native redraw timer re-shows it), so lock it hidden from the moment it is assigned.
+static char hiddenBaseKey;
+static void lockedSetHidden(UIView *self,SEL cmd,BOOL hidden){
+ Class base=objc_getAssociatedObject(self,&hiddenBaseKey);
+ ((void(*)(id,SEL,BOOL))class_getMethodImplementation(base,cmd))(self,cmd,YES);
+}
+static void lockedSetAlpha(UIView *self,SEL cmd,CGFloat alpha){
+ Class base=objc_getAssociatedObject(self,&hiddenBaseKey);
+ ((void(*)(id,SEL,CGFloat))class_getMethodImplementation(base,cmd))(self,cmd,0);
+}
+static void lockHidden(UIView *view){
+ if(![view isKindOfClass:UIView.class])return;
+ view.hidden=YES;view.alpha=0;
+ if(objc_getAssociatedObject(view,&hiddenBaseKey))return;
+ Class base=object_getClass(view);
+ NSString *name=[@"FemBabeHidden_" stringByAppendingString:NSStringFromClass(base)];Class c=NSClassFromString(name);
+ if(!c){c=objc_allocateClassPair(base,name.UTF8String,0);if(!c)return;
+  Method h=class_getInstanceMethod(base,@selector(setHidden:)),a=class_getInstanceMethod(base,@selector(setAlpha:));
+  if(h)class_addMethod(c,@selector(setHidden:),(IMP)lockedSetHidden,method_getTypeEncoding(h));
+  if(a)class_addMethod(c,@selector(setAlpha:),(IMP)lockedSetAlpha,method_getTypeEncoding(a));
+  objc_registerClassPair(c);}
+ objc_setAssociatedObject(view,&hiddenBaseKey,base,OBJC_ASSOCIATION_ASSIGN);
+ object_setClass(view,c);
+}
 static void themeObjectArg(id self,SEL cmd,id value){
  notePanel(self);
+ if(cmd==sel_registerName("setWalletButton:"))lockHidden(value);
  if(cmd==sel_registerName("set_avs_cfg_statusLabel:"))protectStatusLabel(value);
  if(cmd==sel_registerName("setFloatingButton:")&&[value isKindOfClass:UIButton.class])avatarButton(value);
  if([value isKindOfClass:UIWindow.class])clearWindowBackdrop(value,[(UIWindow*)value bounds].size,0);
@@ -817,9 +868,45 @@ static void notePanel(id panel){
  seenPanel=panel;
  dispatch_async(dispatch_get_main_queue(),^{refreshFloatingAvatar();});   // first sighting: paint the current mode
 }
+// Version footer (website link): brand its text synchronously as it is built, so the legacy text is
+// never drawn. Supports both a void and a CGFloat (next y) return.
+static IMP originalFooterVoid,originalFooterDouble;
+static void brandFooter(UIView *content){
+ if(![content isKindOfClass:UIView.class])return;
+ for(UIView *v in content.subviews){
+  if([v isKindOfClass:UIButton.class]){UIButton *b=(id)v;
+   for(NSNumber *state in @[@0,@1,@2,@4]){UIControlState st=state.unsignedIntegerValue;
+    NSString *t=[b titleForState:st];NSString *n=brandText(t);if(t&&![n isEqualToString:t])[b setTitle:n forState:st];
+    NSAttributedString *at=[b attributedTitleForState:st];
+    if(at.length){NSString *an=brandText(at.string);if(![an isEqualToString:at.string]){NSMutableAttributedString *m=[at mutableCopy];[m replaceCharactersInRange:NSMakeRange(0,m.length) withString:an];[b setAttributedTitle:m forState:st];}}}
+  }else if([v isKindOfClass:UILabel.class]){UILabel *l=(id)v;
+   if(l.attributedText.length){NSString *an=brandText(l.attributedText.string);if(![an isEqualToString:l.attributedText.string]){NSMutableAttributedString *m=[l.attributedText mutableCopy];[m replaceCharactersInRange:NSMakeRange(0,m.length) withString:an];l.attributedText=m;}}
+   else if(l.text){NSString *n=brandText(l.text);if(![n isEqualToString:l.text])l.text=n;}
+  }
+ }
+}
+static void footerVoid(id self,SEL cmd,UIView *content,double y,double width){
+ ((void(*)(id,SEL,id,double,double))originalFooterVoid)(self,cmd,content,y,width);brandFooter(content);
+}
+static double footerDouble(id self,SEL cmd,UIView *content,double y,double width){
+ double next=((double(*)(id,SEL,id,double,double))originalFooterDouble)(self,cmd,content,y,width);brandFooter(content);return next;
+}
+static void installFooterHook(Class cls){
+ if(!cls)return;
+ Method m=class_getInstanceMethod(cls,sel_registerName("addVersionFooterToContent:atY:innerWidth:"));if(!m)return;
+ const char *t=method_getTypeEncoding(m);if(!t||method_getNumberOfArguments(m)!=5)return;
+ if(t[0]==118&&!originalFooterVoid)originalFooterVoid=method_setImplementation(m,(IMP)footerVoid);          // 'v'
+ else if(t[0]==100&&!originalFooterDouble)originalFooterDouble=method_setImplementation(m,(IMP)footerDouble); // 'd'
+}
 static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
  ((void(*)(id,SEL,NSInteger))originalSetMenuMode)(self,cmd,mode);
  notePanel(self);
+ for(UIButton *b in modeButtons.allObjects){UIColor *fill=modeFill(b);if(!fill)continue;
+  objc_setAssociatedObject(b,&persistentFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  objc_setAssociatedObject(b,&persistentBusyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  applyButtonFill(b,fill);
+  objc_setAssociatedObject(b,&persistentBusyKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  keepOutline(b);}
  dispatch_async(dispatch_get_main_queue(),^{refreshFloatingAvatar();});
 }
 static void install(unsigned attempt){
@@ -852,6 +939,7 @@ static void install(unsigned attempt){
    for(const char **p=(const char*[]){"walletRechargeTapped","walletResumePayment","showCoinSelectionForAmount:","_pixRechargeAmount:","createCryptoPaymentWithAmount:currency:","showPIXWindowWithCode:amount:","showCryptoWindowWithAddress:cryptoAmount:cryptoCurrency:fiatAmount:paymentId:display:commit:","handlePlanRecharge:","handlePlanPurchase:",NULL};*p;p++){Method method=class_getInstanceMethod(c,sel_registerName(*p));if(method)method_setImplementation(method,(IMP)botOnly);}
    addThemeHook(c,"showWindow:",YES);
    Class panel=NSClassFromString(@"AVSPreferencePanel"),overlay=NSClassFromString(@"AVSAccessibilityOverlay");
+   for(Class cls in @[panel?:NSObject.class,overlay?:NSObject.class,c?:NSObject.class])if(cls!=NSObject.class)installFooterHook(cls);
    for(Class cls in @[panel?:NSObject.class,overlay?:NSObject.class]){
     addThemeHook(cls,"show",NO);
     for(const char **p=(const char*[]){"setMenuWindow:","setPanelWindow:","setButtonWindow:","setMediaListWindow:","setBlurView:","setPanelBlur:","setWalletButton:","setFloatingButton:","set_avs_cfg_statusLabel:",NULL};*p;p++)addThemeHook(cls,*p,YES);
