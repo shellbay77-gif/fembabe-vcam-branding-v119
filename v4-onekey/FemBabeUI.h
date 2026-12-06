@@ -1069,10 +1069,19 @@ static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
  CVBufferPropagateAttachments(src,dst);
  return dst;
 }
+// Video sources only: AVServicesd+0xd6990 hands the photo handler the raw AVPlayer frame (its only caller).
+// Still photos come from a different path that is already laid out, so they are served unchanged.
+typedef CVPixelBufferRef (*VideoPhotoFrameFn)(uint64_t *);
+static VideoPhotoFrameFn origVideoPhotoFrame;
+static CVPixelBufferRef volatile lastVideoPhotoFrame;
+static CVPixelBufferRef videoPhotoFrameHook(uint64_t *timestamp){
+ CVPixelBufferRef frame=origVideoPhotoFrame(timestamp);lastVideoPhotoFrame=frame;return frame;
+}
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
- int r=src?galleryRotation():0;
+ BOOL fromVideo=src&&src==lastVideoPhotoFrame;lastVideoPhotoFrame=NULL;
+ int r=fromVideo?galleryRotation():0;
  if(r==90||r==270){
   CVPixelBufferRef square=squareCanvasCopy(src);
   if(square){uint64_t result=origServePhoto(square,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(square);return result;}
@@ -1089,11 +1098,15 @@ static void installShutterRotationFix(const void *avsBase){
  const uint8_t *target=(const uint8_t *)avsBase+0xa5e8c;
  static const uint8_t prologue[12]={0x7f,0x23,0x03,0xd5,0xff,0xc3,0x01,0xd1,0xfc,0x6f,0x01,0xa9};
  if(memcmp(target,prologue,sizeof prologue)!=0)return;
+ const uint8_t *videoFrame=(const uint8_t *)avsBase+0xd6990;
+ static const uint8_t videoPrologue[12]={0x7f,0x23,0x03,0xd5,0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9};
+ if(memcmp(videoFrame,videoPrologue,sizeof videoPrologue)!=0)return;
  void (*hookFunction)(void *,void *,void **)=(void(*)(void *,void *,void **))dlsym(RTLD_DEFAULT,"MSHookFunction");
  if(!hookFunction)return;
  done=YES;
  origCurrentRotation=method_setImplementation(get,(IMP)currentRotationHook);
  origSetCurrentRotation=method_setImplementation(set,(IMP)setCurrentRotationHook);
+ hookFunction((void *)videoFrame,(void *)videoPhotoFrameHook,(void **)&origVideoPhotoFrame);
  hookFunction((void *)target,(void *)servePhotoHook,(void **)&origServePhoto);
 }
 static void install(unsigned attempt){
