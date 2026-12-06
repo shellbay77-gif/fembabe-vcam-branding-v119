@@ -1071,6 +1071,44 @@ static CVPixelBufferRef rotatedCopy(CVPixelBufferRef src,int degrees){
  CVBufferPropagateAttachments(src,dst);
  return dst;
 }
+// Photo shape the camera asked for: AVServicesd's shared request record ('1DCC', v1) at *(base+0x28bde0):
+// +0x18 width, +0x1c height, +0x20 portrait flag. Returns width/height of the photo as seen upright.
+static const uint8_t *shutterAvsBase;
+static double requestedPhotoAspect(void){
+ if(!shutterAvsBase)return 0;
+ const uint8_t *demand=*(const uint8_t * const *)(shutterAvsBase+0x28bde0);
+ if(!demand||*(const uint32_t *)demand!=0x43434431||*(const uint32_t *)(demand+4)!=1)return 0;
+ uint32_t w=*(const uint32_t *)(demand+0x18),h=*(const uint32_t *)(demand+0x1c),portrait=*(const uint32_t *)(demand+0x20);
+ if(w<2||h<2)return 0;
+ return portrait?(double)MIN(w,h)/MAX(w,h):(double)w/h;
+}
+// The preview fills the camera frame with the source when their shapes are close (e.g. a 2:3 or 9:16 video in a
+// 3:4 photo) and trims the overflow; the photo used to fit the whole frame instead, leaving black side bars.
+// Cut the served frame to the photo's shape the same way (centred), so the photo shows what the preview shows.
+static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
+ size_t w=CVPixelBufferGetWidth(src),h=CVPixelBufferGetHeight(src);
+ if(aspect<=0||w<2||h<2)return NULL;
+ double sourceAspect=(double)w/h,mismatch=fabs(sourceAspect-aspect)/aspect;
+ if(mismatch<0.02||mismatch>0.35)return NULL;
+ size_t outW=w,outH=h;
+ if(sourceAspect<aspect)outH=(size_t)llround(w/aspect);else outW=(size_t)llround(h*aspect);
+ outW&=~(size_t)1;outH&=~(size_t)1;
+ if(outW<2||outH<2)return NULL;
+ CVPixelBufferRef dst=NULL;
+ NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)};
+ if(CVPixelBufferCreate(kCFAllocatorDefault,outW,outH,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
+ static CIContext *context;static dispatch_once_t once;
+ dispatch_once(&once,^{context=[CIContext contextWithOptions:@{kCIContextWorkingColorSpace:NSNull.null,kCIContextOutputColorSpace:NSNull.null,kCIContextCacheIntermediates:@NO}];});
+ @autoreleasepool{
+  CIImage *image=[CIImage imageWithCVPixelBuffer:src];
+  if(!image){CVPixelBufferRelease(dst);return NULL;}
+  CGFloat dx=floor((w-outW)/2.0),dy=floor((h-outH)/2.0);
+  CIImage *cut=[[image imageByCroppingToRect:CGRectMake(dx,dy,outW,outH)] imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx,-dy)];
+  [context render:cut toCVPixelBuffer:dst bounds:CGRectMake(0,0,outW,outH) colorSpace:nil];
+ }
+ CVBufferPropagateAttachments(src,dst);
+ return dst;
+}
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
@@ -1079,6 +1117,10 @@ static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq
  if((r==90||r==270)&&CVPixelBufferGetHeight(src)>CVPixelBufferGetWidth(src)){
   CVPixelBufferRef turned=rotatedCopy(src,r);
   if(turned){uint64_t result=origServePhoto(turned,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(turned);return result;}
+ }
+ if(src&&(r==0||r==180)){
+  CVPixelBufferRef filled=filledCopy(src,requestedPhotoAspect());
+  if(filled){uint64_t result=origServePhoto(filled,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(filled);return result;}
  }
  return origServePhoto(src,maxDim,seq,a3,outW,outH);
 }
@@ -1095,6 +1137,7 @@ static void installShutterRotationFix(const void *avsBase){
  void (*hookFunction)(void *,void *,void **)=(void(*)(void *,void *,void **))dlsym(RTLD_DEFAULT,"MSHookFunction");
  if(!hookFunction)return;
  done=YES;
+ shutterAvsBase=(const uint8_t *)avsBase;
  origCurrentRotation=method_setImplementation(get,(IMP)currentRotationHook);
  origSetCurrentRotation=method_setImplementation(set,(IMP)setCurrentRotationHook);
  hookFunction((void *)target,(void *)servePhotoHook,(void **)&origServePhoto);
