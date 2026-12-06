@@ -928,19 +928,56 @@ static NSString *legacyFree(NSString *text){
  }
  return [text stringByReplacingOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,text.length)];
 }
+static BOOL crownSymbol(UIImage *image){
+ if(!image||![image respondsToSelector:@selector(isSymbolImage)]||!image.isSymbolImage)return NO;
+ return [[image.description lowercaseString] containsString:@"crown"];
+}
 static NSAttributedString *legacyFreeAttributed(NSAttributedString *text){
- if(![text isKindOfClass:NSAttributedString.class])return text;
- NSString *clean=legacyFree(text.string);if(clean==text.string||[clean isEqualToString:text.string])return text;
- NSMutableAttributedString *m=[text mutableCopy];[m replaceCharactersInRange:NSMakeRange(0,m.length) withString:clean];return m;
+ if(![text isKindOfClass:NSAttributedString.class]||text.length<4)return text;
+ if([text.string rangeOfString:@"vcam" options:NSCaseInsensitiveSearch].location==NSNotFound)return text;
+ NSMutableAttributedString *m=[text mutableCopy];
+ NSString *legacy=[@"lord" stringByAppendingString:@"vcam"];
+ for(NSString *prefix in @[@"https://www.",@"https://",@"http://www.",@"http://",@"www.",@""]){
+  NSString *host=[NSString stringWithFormat:@"%@%@.com",prefix,legacy];
+  [m.mutableString replaceOccurrencesOfString:host withString:([prefix hasPrefix:@"http"]?@"https://v.fembabe.org":@"v.fembabe.org") options:NSCaseInsensitiveSearch range:NSMakeRange(0,m.length)];
+ }
+ [m.mutableString replaceOccurrencesOfString:legacy withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,m.length)];
+ [m enumerateAttribute:NSAttachmentAttributeName inRange:NSMakeRange(0,m.length) options:0 usingBlock:^(id value,NSRange range,BOOL *stop){
+  if([value isKindOfClass:NSTextAttachment.class]&&crownSymbol(((NSTextAttachment*)value).image)){
+   NSTextAttachment *heart=[NSTextAttachment new];heart.image=headerHeart();heart.bounds=((NSTextAttachment*)value).bounds;
+   if(CGRectIsEmpty(heart.bounds))heart.bounds=CGRectMake(0,-3,18,18);
+   [m addAttribute:NSAttachmentAttributeName value:heart range:range];
+  }
+ }];
+ return m;
 }
 static IMP origLabelText,origLabelAttr,origButtonTitle,origButtonAttr;
 static void labelSetText(UILabel *self,SEL cmd,NSString *t){((void(*)(id,SEL,id))origLabelText)(self,cmd,legacyFree(t));}
 static void labelSetAttr(UILabel *self,SEL cmd,NSAttributedString *t){((void(*)(id,SEL,id))origLabelAttr)(self,cmd,legacyFreeAttributed(t));}
 static void buttonSetTitle(UIButton *self,SEL cmd,NSString *t,UIControlState st){((void(*)(id,SEL,id,UIControlState))origButtonTitle)(self,cmd,legacyFree(t),st);}
 static void buttonSetAttr(UIButton *self,SEL cmd,NSAttributedString *t,UIControlState st){((void(*)(id,SEL,id,UIControlState))origButtonAttr)(self,cmd,legacyFreeAttributed(t),st);}
+static IMP origLabelDraw,origImageSet;
+static void labelDraw(UILabel *self,SEL cmd,CGRect rect){
+ NSAttributedString *a=self.attributedText;
+ if(a.length>=4&&[a.string rangeOfString:@"vcam" options:NSCaseInsensitiveSearch].location!=NSNotFound){
+  NSAttributedString *clean=legacyFreeAttributed(a);
+  // Header title (name + camera + crown symbols): use the same final title the theme pass sets,
+  // so there is no second change afterwards.
+  if(a.length<36&&[a.string containsString:@"\uFFFC"]&&[[clean.string.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] hasPrefix:@"fembabe"])
+   ((void(*)(id,SEL,id))origLabelText)(self,@selector(setText:),@"FemBabe 📷 🤍");
+  else ((void(*)(id,SEL,id))origLabelAttr)(self,@selector(setAttributedText:),clean);
+ }
+ ((void(*)(id,SEL,CGRect))origLabelDraw)(self,cmd,rect);
+}
+static void imageSet(UIImageView *self,SEL cmd,UIImage *image){
+ if(crownSymbol(image))image=headerHeart();
+ ((void(*)(id,SEL,id))origImageSet)(self,cmd,image);
+}
 static void installLegacyTextFilter(void){
  static BOOL done;if(done)return;done=YES;
  Method m;
+ if((m=class_getInstanceMethod(UILabel.class,@selector(drawTextInRect:))))origLabelDraw=method_setImplementation(m,(IMP)labelDraw);
+ if((m=class_getInstanceMethod(UIImageView.class,@selector(setImage:))))origImageSet=method_setImplementation(m,(IMP)imageSet);
  if((m=class_getInstanceMethod(UILabel.class,@selector(setText:))))origLabelText=method_setImplementation(m,(IMP)labelSetText);
  if((m=class_getInstanceMethod(UILabel.class,@selector(setAttributedText:))))origLabelAttr=method_setImplementation(m,(IMP)labelSetAttr);
  if((m=class_getInstanceMethod(UIButton.class,@selector(setTitle:forState:))))origButtonTitle=method_setImplementation(m,(IMP)buttonSetTitle);
