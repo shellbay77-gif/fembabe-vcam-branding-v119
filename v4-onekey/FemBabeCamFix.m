@@ -12,10 +12,16 @@
 // preview instead fills the frame when the shapes are close (a 2:3 or 9:16 picture in a 3:4 photo). For both
 // photo paths (composer +0xa680 and live-frame fallback +0xa970), an unrotated picture whose shape is within 35%
 // of the photo's is cut (centred) to the photo's shape before the render, so the photo matches the preview.
+//
+// Wrong rotation: the rotation the transform applies comes from the served photo record (settings+8), which is
+// intermittently stale (e.g. 180 or 0 when the panel is at 90). The live preview record (vcam_ccframe.bin) always
+// carries the panel's current rotation, so before the composer's transform we overwrite settings+8 with the frame
+// record's rotation. The photo then rotates exactly like the preview.
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
 #include <math.h>
+#include <stdio.h>
 #include <mach-o/dyld.h>
 #include <ptrauth.h>
 #include <stdint.h>
@@ -31,11 +37,31 @@ static __thread int swapNextRender;
 
 static uintptr_t returnAddress(void *p) { return (uintptr_t)ptrauth_strip(p, ptrauth_key_return_address); }
 
+// Rotation the live preview was last drawn with, from vcam_ccframe.bin. Layout: outer magic 'CCJM' (0x43434a4d)
+// at 0, inner 'CCJ2' record at +0x10, rotation (degrees) at +0x38. Returns 0/90/180/270, or -1 if unavailable.
+static int framePreviewRotation(void) {
+    static const char *path = "/var/mobile/Library/Caches/com.apple.cameracaptured/camgraph/vcam_ccframe.bin";
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    uint32_t head[16];
+    size_t n = fread(head, 1, sizeof head, f);
+    fclose(f);
+    if (n < 0x3c) return -1;
+    if (head[0] != 0x43434a4d || head[4] != 0x43434a32) return -1;  // outer + inner magic
+    int degrees = (int)head[0xe];  // 0x38 / 4
+    degrees = ((degrees % 360) + 360) % 360;
+    if (degrees == 0 || degrees == 90 || degrees == 180 || degrees == 270) return degrees;
+    return -1;
+}
+
 static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width, uint64_t height, void *x5,
                            void *settings, double sourceWidth, double sourceHeight) {
     if (returnAddress(__builtin_return_address(0)) == vcBase + 0xa84c) {
         swapNextRender = 0;
         if (settings) {
+            // Correct the stale served-photo rotation with the preview's current rotation.
+            int frameRot = framePreviewRotation();
+            if (frameRot >= 0) *(int *)((char *)settings + 8) = frameRot;
             int degrees = *(const int *)((const char *)settings + 8);
             degrees = ((degrees % 360) + 360) % 360;
             if (degrees == 90 || degrees == 270) {
