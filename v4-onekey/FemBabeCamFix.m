@@ -10,7 +10,7 @@
 //
 // Black side bars: the same render step fits the picture inside the photo and fills the rest with black. The
 // preview instead fills the frame when the shapes are close (a 2:3 or 9:16 picture in a 3:4 photo). For both
-// photo paths (composer +0xa680 and live-frame fallback +0xa970), an unrotated picture whose shape is within 35%
+// photo paths (composer +0xa680 and live-frame fallback +0xa970), an unrotated picture of any shape (fill-crop)
 // of the photo's is cut (centred) to the photo's shape before the render, so the photo matches the preview.
 //
 // Wrong rotation: the rotation the transform applies comes from the served photo record (settings+8), which is
@@ -84,7 +84,7 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
         if (dw > 1 && dh > 1) {
             double target = (double)dw / dh, source = (double)width / height, mismatch = fabs(source - target) / target;
-            if (mismatch > 0.02 && mismatch < 0.35) {
+            if (mismatch > 0.02) {
                 uint64_t w = width, h = height;
                 if (source > target) w = (uint64_t)llround(height * target); else h = (uint64_t)llround(width / target);
                 w &= ~(uint64_t)1; h &= ~(uint64_t)1;
