@@ -1031,10 +1031,8 @@ static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
 }
 // Shutter photo with a rotated gallery source (Rotate left/right = 90/270 degrees).
 // AVServicesd serves the raw, unrotated source frame for the shutter (AVServicesd+0xa5e8c, only caller is the
-// photo-request handler). The camera side applies the rotation only to frames taller than wide, and does it inside
-// a canvas of the frame's own shape, so a portrait frame turned 90 degrees keeps only its middle square (zoomed,
-// sides cut). Frames that are not portrait are left unrotated and fitted. Serving the frame already rotated (the
-// same angle the camera uses: degrees * -pi/180) gives a landscape frame that is fitted whole, like the preview.
+// photo-request handler). The camera side rotates it inside a box of the frame's own shape, so a non-square frame
+// turned 90 degrees keeps only its middle square. Serving it centred on a black square canvas keeps it whole.
 static __weak id rotationOwner;
 static volatile int lastGalleryRotation;
 static IMP origCurrentRotation,origSetCurrentRotation;
@@ -1051,22 +1049,21 @@ static int galleryRotation(void){
  int r=owner?((int(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentRotation")):lastGalleryRotation;
  return ((r%360)+360)%360;
 }
-static CVPixelBufferRef rotatedCopy(CVPixelBufferRef src,int degrees){
- size_t w=CVPixelBufferGetWidth(src),h=CVPixelBufferGetHeight(src);
- if(w<2||h<2||w>8192||h>8192)return NULL;
- size_t outW=h,outH=w;
+static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
+ size_t w=CVPixelBufferGetWidth(src),h=CVPixelBufferGetHeight(src),side=MAX(w,h);
+ if(w<2||h<2||w==h||side>8192)return NULL;
  CVPixelBufferRef dst=NULL;
  NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)};
- if(CVPixelBufferCreate(kCFAllocatorDefault,outW,outH,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
+ if(CVPixelBufferCreate(kCFAllocatorDefault,side,side,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
  static CIContext *context;static dispatch_once_t once;
  dispatch_once(&once,^{context=[CIContext contextWithOptions:@{kCIContextWorkingColorSpace:NSNull.null,kCIContextOutputColorSpace:NSNull.null,kCIContextCacheIntermediates:@NO}];});
  @autoreleasepool{
   CIImage *image=[CIImage imageWithCVPixelBuffer:src];
   if(!image){CVPixelBufferRelease(dst);return NULL;}
-  CIImage *turned=[image imageByApplyingTransform:CGAffineTransformMakeRotation(-degrees*M_PI/180.0)];
-  CGRect e=turned.extent;
-  turned=[turned imageByApplyingTransform:CGAffineTransformMakeTranslation(-e.origin.x,-e.origin.y)];
-  [context render:turned toCVPixelBuffer:dst bounds:CGRectMake(0,0,outW,outH) colorSpace:nil];
+  CIImage *black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:CGRectMake(0,0,side,side)];
+  CGFloat dx=floor((side-w)/2.0),dy=floor((side-h)/2.0);
+  CIImage *placed=[[image imageByApplyingTransform:CGAffineTransformMakeTranslation(dx,dy)] imageByCompositingOverImage:black];
+  [context render:placed toCVPixelBuffer:dst bounds:CGRectMake(0,0,side,side) colorSpace:nil];
  }
  CVBufferPropagateAttachments(src,dst);
  return dst;
@@ -1113,10 +1110,11 @@ typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uin
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
  int r=src?galleryRotation():0;
- // Only portrait frames get the camera-side rotation; a frame that is already landscape is served as is.
- if((r==90||r==270)&&CVPixelBufferGetHeight(src)>CVPixelBufferGetWidth(src)){
-  CVPixelBufferRef turned=rotatedCopy(src,r);
-  if(turned){uint64_t result=origServePhoto(turned,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(turned);return result;}
+ // The camera rotates the frame inside a box of the frame's own shape and cuts what sticks out; on a square
+ // canvas nothing sticks out, so the whole rotated picture is kept.
+ if(r==90||r==270){
+  CVPixelBufferRef square=squareCanvasCopy(src);
+  if(square){uint64_t result=origServePhoto(square,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(square);return result;}
  }
  if(src&&(r==0||r==180)){
   CVPixelBufferRef filled=filledCopy(src,requestedPhotoAspect());
