@@ -42,7 +42,7 @@ jobs:
           lipo -info OneKeyOverlay.dylib
       - name: Compile signed arm64e camera fix
         run: |
-          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc v4-onekey/FemBabeCamFix.m -framework Foundation -framework CoreImage -framework CoreVideo -o FemBabeCamFix.dylib
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc v4-onekey/FemBabeCamFix.m -framework Foundation -framework CoreImage -framework CoreVideo -framework CoreGraphics -o FemBabeCamFix.dylib
           ldid -S FemBabeCamFix.dylib
           lipo -info FemBabeCamFix.dylib
       - uses: actions/upload-artifact@v4
