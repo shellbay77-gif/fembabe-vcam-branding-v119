@@ -400,7 +400,7 @@ static void themeView(UIView *v){
    // The branded title uses a separate attributed/symbol rendering path in
    // some native screens. Replace the complete title rather than searching
    // only for an emoji crown in its text.
-   NSString *title=[(label.attributedText.string?:old) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+   NSString *title=[brandText(label.attributedText.string?:old) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
    if([title.lowercaseString hasPrefix:@"fembabe"]&&title.length<36&&CGRectGetMinY(label.frame)<50){
     label.attributedText=nil;label.text=@"FemBabe 📷 🤍";
     for(UIView *child in label.subviews)if([child isKindOfClass:UIImageView.class])child.hidden=YES;
@@ -977,7 +977,6 @@ static void imageSet(UIImageView *self,SEL cmd,UIImage *image){
 static void installLegacyTextFilter(void){
  static BOOL done;if(done)return;done=YES;
  Method m;
- if((m=class_getInstanceMethod(UILabel.class,@selector(drawTextInRect:))))origLabelDraw=method_setImplementation(m,(IMP)labelDraw);
  if((m=class_getInstanceMethod(UIImageView.class,@selector(setImage:))))origImageSet=method_setImplementation(m,(IMP)imageSet);
  if((m=class_getInstanceMethod(UILabel.class,@selector(setText:))))origLabelText=method_setImplementation(m,(IMP)labelSetText);
  if((m=class_getInstanceMethod(UILabel.class,@selector(setAttributedText:))))origLabelAttr=method_setImplementation(m,(IMP)labelSetAttr);
@@ -992,15 +991,18 @@ static void installFooterHook(Class cls){
  else if(t[0]==100&&!originalFooterDouble)originalFooterDouble=method_setImplementation(m,(IMP)footerDouble); // 'd'
 }
 static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
+ [CATransaction begin];
  ((void(*)(id,SEL,NSInteger))originalSetMenuMode)(self,cmd,mode);
  notePanel(self);
- queueThemeRefresh(self);
+ themeOwnedWindows(self);
  for(UIButton *b in modeButtons.allObjects){UIColor *fill=modeFill(b);if(!fill)continue;
   objc_setAssociatedObject(b,&persistentFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   objc_setAssociatedObject(b,&persistentBusyKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   applyButtonFill(b,fill);
   objc_setAssociatedObject(b,&persistentBusyKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   keepOutline(b);}
+ [CATransaction commit];
+ queueThemeRefresh(self);   // catch anything the native code changes later in this run-loop turn
  dispatch_async(dispatch_get_main_queue(),^{refreshFloatingAvatar();});
 }
 static void install(unsigned attempt){
