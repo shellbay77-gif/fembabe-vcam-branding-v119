@@ -3,6 +3,8 @@
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
+#import <CoreImage/CoreImage.h>
+#import <CoreVideo/CoreVideo.h>
 static IMP original,originalLogin;
 static IMP originalExpired;
 static char busyKey, inputKey, themeQueuedKey, themeRefreshingKey;
@@ -1027,6 +1029,73 @@ static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
  queueThemeRefresh(self);   // catch anything the native code changes later in this run-loop turn
  dispatch_async(dispatch_get_main_queue(),^{refreshFloatingAvatar();});
 }
+// Shutter photo with a rotated gallery source (Rotate left/right = 90/270 degrees).
+// AVServicesd serves the raw, unrotated source frame for the shutter (AVServicesd+0xa5e8c, only caller is the
+// photo-request handler). The camera side then rotates that frame inside a canvas of the frame's own size, so a
+// portrait frame turned 90 degrees keeps only its middle square (zoomed, sides cut, black all round). Serving the
+// frame centred on a black square canvas makes that rotate-and-crop lossless, so the photo matches the preview.
+static __weak id rotationOwner;
+static volatile int lastGalleryRotation;
+static IMP origCurrentRotation,origSetCurrentRotation;
+static int currentRotationHook(id self,SEL cmd){
+ rotationOwner=self;
+ int r=((int(*)(id,SEL))origCurrentRotation)(self,cmd);lastGalleryRotation=r;return r;
+}
+static void setCurrentRotationHook(id self,SEL cmd,int r){
+ rotationOwner=self;lastGalleryRotation=r;
+ ((void(*)(id,SEL,int))origSetCurrentRotation)(self,cmd,r);
+}
+static int galleryRotation(void){
+ id owner=rotationOwner;
+ int r=owner?((int(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentRotation")):lastGalleryRotation;
+ return ((r%360)+360)%360;
+}
+static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
+ size_t w=CVPixelBufferGetWidth(src),h=CVPixelBufferGetHeight(src),side=MAX(w,h);
+ if(w<2||h<2||w==h||side>8192)return NULL;
+ CVPixelBufferRef dst=NULL;
+ NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)};
+ if(CVPixelBufferCreate(kCFAllocatorDefault,side,side,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
+ static CIContext *context;static dispatch_once_t once;
+ dispatch_once(&once,^{context=[CIContext contextWithOptions:@{kCIContextWorkingColorSpace:NSNull.null,kCIContextOutputColorSpace:NSNull.null,kCIContextCacheIntermediates:@NO}];});
+ @autoreleasepool{
+  CIImage *image=[CIImage imageWithCVPixelBuffer:src];
+  if(!image){CVPixelBufferRelease(dst);return NULL;}
+  CIImage *black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:CGRectMake(0,0,side,side)];
+  CGFloat dx=floor((side-w)/2.0),dy=floor((side-h)/2.0);
+  CIImage *placed=[[image imageByApplyingTransform:CGAffineTransformMakeTranslation(dx,dy)] imageByCompositingOverImage:black];
+  [context render:placed toCVPixelBuffer:dst bounds:CGRectMake(0,0,side,side) colorSpace:nil];
+ }
+ CVBufferPropagateAttachments(src,dst);
+ return dst;
+}
+typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+static ServePhotoFn origServePhoto;
+static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
+ int r=src?galleryRotation():0;
+ if(r==90||r==270){
+  CVPixelBufferRef square=squareCanvasCopy(src);
+  if(square){uint64_t result=origServePhoto(square,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(square);return result;}
+ }
+ return origServePhoto(src,maxDim,seq,a3,outW,outH);
+}
+static void installShutterRotationFix(const void *avsBase){
+ static BOOL done;if(done||!avsBase)return;
+ Class overlay=NSClassFromString(@"AVSAccessibilityOverlay");
+ Method get=overlay?class_getInstanceMethod(overlay,sel_registerName("currentRotation")):NULL;
+ Method set=overlay?class_getInstanceMethod(overlay,sel_registerName("setCurrentRotation:")):NULL;
+ if(!get||!set)return;
+ // Only hook the exact AVServicesd build this package ships: check the function prologue first.
+ const uint8_t *target=(const uint8_t *)avsBase+0xa5e8c;
+ static const uint8_t prologue[12]={0x7f,0x23,0x03,0xd5,0xff,0xc3,0x01,0xd1,0xfc,0x6f,0x01,0xa9};
+ if(memcmp(target,prologue,sizeof prologue)!=0)return;
+ void (*hookFunction)(void *,void *,void **)=(void(*)(void *,void *,void **))dlsym(RTLD_DEFAULT,"MSHookFunction");
+ if(!hookFunction)return;
+ done=YES;
+ origCurrentRotation=method_setImplementation(get,(IMP)currentRotationHook);
+ origSetCurrentRotation=method_setImplementation(set,(IMP)setCurrentRotationHook);
+ hookFunction((void *)target,(void *)servePhotoHook,(void **)&origServePhoto);
+}
 static void install(unsigned attempt){
  installFloatingFirstFrame();
  Class c=NSClassFromString(@"AVSPresentationController");
@@ -1074,6 +1143,7 @@ static void install(unsigned attempt){
    Class localData=NSClassFromString(@"AVSLocalDataProvider");
    Method avsMethod=localData?class_getInstanceMethod(localData,sel_registerName("_avs_dat_picker")):NULL;
    Dl_info avsInfo;if(avsMethod&&!avsImageBase&&dladdr((const void*)method_getImplementation(avsMethod),&avsInfo))avsImageBase=avsInfo.dli_fbase;
+   installShutterRotationFix(avsImageBase);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
