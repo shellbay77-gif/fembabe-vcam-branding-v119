@@ -7,7 +7,15 @@
 // the camera's photo buffer (+0xb82c). With a 90/270 rotation the canvas has the wrong shape, so only the middle
 // square of the picture survives. Swapping the canvas width/height for those two calls (and only when called
 // from the composer) keeps the whole rotated picture, matching the preview.
+//
+// Black side bars: the same render step fits the picture inside the photo and fills the rest with black. The
+// preview instead fills the frame when the shapes are close (a 2:3 or 9:16 picture in a 3:4 photo). For both
+// photo paths (composer +0xa680 and live-frame fallback +0xa970), an unrotated picture whose shape is within 35%
+// of the photo's is cut (centred) to the photo's shape before the render, so the photo matches the preview.
+#import <CoreImage/CoreImage.h>
+#import <CoreVideo/CoreVideo.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <mach-o/dyld.h>
 #include <ptrauth.h>
 #include <stdint.h>
@@ -40,9 +48,27 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
 }
 
 static uint64_t renderHook(void *destination, void *image, uint64_t width, uint64_t height) {
-    if (swapNextRender && returnAddress(__builtin_return_address(0)) == vcBase + 0xa870) {
+    uintptr_t caller = returnAddress(__builtin_return_address(0));
+    if (swapNextRender && caller == vcBase + 0xa870) {
         uint64_t t = width; width = height; height = t;
         swapNextRender = 0;
+        return origRender(destination, image, width, height);
+    }
+    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image && width > 1 && height > 1) {
+        size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
+        if (dw > 1 && dh > 1) {
+            double target = (double)dw / dh, source = (double)width / height, mismatch = fabs(source - target) / target;
+            if (mismatch > 0.02 && mismatch < 0.35) {
+                uint64_t w = width, h = height;
+                if (source > target) w = (uint64_t)llround(height * target); else h = (uint64_t)llround(width / target);
+                w &= ~(uint64_t)1; h &= ~(uint64_t)1;
+                if (w > 1 && h > 1) {
+                    CGFloat dx = floor((width - w) / 2.0), dy = floor((height - h) / 2.0);
+                    CIImage *moved = [(__bridge CIImage *)image imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx, -dy)];
+                    if (moved) return origRender(destination, (__bridge void *)moved, w, h);
+                }
+            }
+        }
     }
     return origRender(destination, image, width, height);
 }
@@ -62,10 +88,12 @@ static void imageAdded(const struct mach_header *header, intptr_t slide) {
     static const uint8_t renderStart[12] = {0x7f, 0x23, 0x03, 0xd5, 0xff, 0x43, 0x04, 0xd1, 0xef, 0x3b, 0x07, 0x6d};
     static const uint8_t transformCall[4] = {0x47, 0x10, 0x00, 0x94};
     static const uint8_t renderCall[4] = {0xf0, 0x03, 0x00, 0x94};
+    static const uint8_t fallbackRenderCall[4] = {0x9d, 0x03, 0x00, 0x94};
     if (!bytesMatch(base + 0xe964, transformStart, sizeof transformStart) ||
         !bytesMatch(base + 0xb82c, renderStart, sizeof renderStart) ||
         !bytesMatch(base + 0xa848, transformCall, sizeof transformCall) ||
-        !bytesMatch(base + 0xa86c, renderCall, sizeof renderCall)) return;
+        !bytesMatch(base + 0xa86c, renderCall, sizeof renderCall) ||
+        !bytesMatch(base + 0xa9b8, fallbackRenderCall, sizeof fallbackRenderCall)) return;
     void (*hookFunction)(void *, void *, void **) = (void (*)(void *, void *, void **))dlsym(RTLD_DEFAULT, "MSHookFunction");
     if (!hookFunction) return;
     vcBase = base;
