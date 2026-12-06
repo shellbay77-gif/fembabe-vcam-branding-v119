@@ -76,9 +76,10 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
 static uint64_t renderHook(void *destination, void *image, uint64_t width, uint64_t height) {
     uintptr_t caller = returnAddress(__builtin_return_address(0));
     if (swapNextRender && caller == vcBase + 0xa870) {
+        // 90/270: the picture is rotated, so the canvas dims are swapped. Fall through to the same fill-crop
+        // below so the rotated picture also fills the photo (no side bars), matching the preview.
         uint64_t t = width; width = height; height = t;
         swapNextRender = 0;
-        return origRender(destination, image, width, height);
     }
     if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image && width > 1 && height > 1) {
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
