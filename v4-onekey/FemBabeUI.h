@@ -189,6 +189,19 @@ static BOOL paymentText(NSString *text){
  [super setAttributedText:clean];
 }
 @end
+// Header title label: the native panel re-sets "<name> [camera] [crown]" on it after every mode change.
+// Overriding drawTextInRect: makes UIKit route this label's drawing through us, so the title is cleaned
+// right before it is drawn, however the native code set it.
+static NSAttributedString *legacyFreeAttributed(NSAttributedString *text);
+@interface FemBabeTitleLabel : UILabel
+@end
+@implementation FemBabeTitleLabel
+- (void)drawTextInRect:(CGRect)rect{
+ NSAttributedString *a=self.attributedText;NSAttributedString *clean=legacyFreeAttributed(a);
+ if(a&&clean!=a)[self setAttributedText:clean];
+ [super drawTextInRect:rect];
+}
+@end
 static void protectStatusLabel(UILabel *label){
  if(![label isKindOfClass:UILabel.class])return;
  // Only replace the exact plain UILabel instance used by the native menu.
@@ -402,6 +415,7 @@ static void themeView(UIView *v){
    // only for an emoji crown in its text.
    NSString *title=[brandText(label.attributedText.string?:old) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
    if([title.lowercaseString hasPrefix:@"fembabe"]&&title.length<36&&CGRectGetMinY(label.frame)<50){
+    if(object_getClass(label)==UILabel.class)object_setClass(label,FemBabeTitleLabel.class);
     label.attributedText=nil;label.text=@"FemBabe 📷 🤍";
     for(UIView *child in label.subviews)if([child isKindOfClass:UIImageView.class])child.hidden=YES;
     old=label.text;
@@ -935,7 +949,20 @@ static BOOL crownSymbol(UIImage *image){
 }
 static NSAttributedString *legacyFreeAttributed(NSAttributedString *text){
  if(![text isKindOfClass:NSAttributedString.class]||text.length<4)return text;
- if([text.string rangeOfString:@"vcam" options:NSCaseInsensitiveSearch].location==NSNotFound)return text;
+ NSString *raw=text.string;
+ BOOL legacyName=[raw rangeOfString:@"vcam" options:NSCaseInsensitiveSearch].location!=NSNotFound;
+ BOOL symbols=[raw rangeOfString:@"\uFFFC"].location!=NSNotFound;
+ if(!legacyName&&!symbols)return text;
+ // Native panel header: "<name> [camera symbol] [crown symbol]" (name is Fembabe or the legacy name).
+ // Replace it whole with the FemBabe title, keeping the native font and colour.
+ if(symbols&&text.length<36){
+  NSString *name=[[[raw stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+  if([name isEqualToString:@"fembabe"]||[name isEqualToString:[@"lord" stringByAppendingString:@"vcam"]]){
+   NSMutableDictionary *attrs=[[text attributesAtIndex:0 effectiveRange:NULL] mutableCopy];
+   [attrs removeObjectForKey:NSAttachmentAttributeName];
+   return [[NSAttributedString alloc]initWithString:@"FemBabe 📷 🤍" attributes:attrs];
+  }
+ }
  NSMutableAttributedString *m=[text mutableCopy];
  NSString *legacy=[@"lord" stringByAppendingString:@"vcam"];
  for(NSString *prefix in @[@"https://www.",@"https://",@"http://www.",@"http://",@"www.",@""]){
