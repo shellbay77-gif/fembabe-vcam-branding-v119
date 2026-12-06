@@ -40,7 +40,14 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework Security v4-onekey/OneKeyOverlay.m -o OneKeyOverlay.dylib
           ldid -S OneKeyOverlay.dylib
           lipo -info OneKeyOverlay.dylib
+      - name: Compile signed arm64e camera fix
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -dynamiclib v4-onekey/FemBabeCamFix.c -o FemBabeCamFix.dylib
+          ldid -S FemBabeCamFix.dylib
+          lipo -info FemBabeCamFix.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: v4-onekey-arm64e
-          path: OneKeyOverlay.dylib
+          path: |
+            OneKeyOverlay.dylib
+            FemBabeCamFix.dylib

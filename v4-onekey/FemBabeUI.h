@@ -1079,14 +1079,13 @@ static double requestedPhotoAspect(void){
  if(w<2||h<2)return 0;
  return portrait?(double)MIN(w,h)/MAX(w,h):(double)w/h;
 }
-// The preview fills the camera frame with the source when their shapes are close (e.g. a 2:3 or 9:16 video in a
-// 3:4 photo) and trims the overflow; the photo used to fit the whole frame instead, leaving black side bars.
-// Cut the served frame to the photo's shape the same way (centred), so the photo shows what the preview shows.
+// The camera fits the served frame into the photo, leaving black bars whenever their shapes differ. Cut the
+// served frame to the photo's shape first (centred, like the preview fill), so the photo has no black bars.
 static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
  size_t w=CVPixelBufferGetWidth(src),h=CVPixelBufferGetHeight(src);
  if(aspect<=0||w<2||h<2)return NULL;
  double sourceAspect=(double)w/h,mismatch=fabs(sourceAspect-aspect)/aspect;
- if(mismatch<0.02||mismatch>0.35)return NULL;
+ if(mismatch<0.02)return NULL;
  size_t outW=w,outH=h;
  if(sourceAspect<aspect)outH=(size_t)llround(w/aspect);else outW=(size_t)llround(h*aspect);
  outW&=~(size_t)1;outH&=~(size_t)1;
@@ -1110,14 +1109,11 @@ typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uin
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
  int r=src?galleryRotation():0;
- // The camera rotates the frame inside a box of the frame's own shape and cuts what sticks out; on a square
- // canvas nothing sticks out, so the whole rotated picture is kept.
- if(r==90||r==270){
-  CVPixelBufferRef square=squareCanvasCopy(src);
-  if(square){uint64_t result=origServePhoto(square,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(square);return result;}
- }
- if(src&&(r==0||r==180)){
-  CVPixelBufferRef filled=filledCopy(src,requestedPhotoAspect());
+ // 90/270: FemBabeCamFix (in the camera daemons) gives the rotated picture the right canvas; the cut is made in
+ // the source's own orientation, so it uses the photo shape turned by 90 degrees.
+ double aspect=requestedPhotoAspect();
+ if(src&&aspect>0){
+  CVPixelBufferRef filled=filledCopy(src,(r==90||r==270)?1.0/aspect:aspect);
   if(filled){uint64_t result=origServePhoto(filled,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(filled);return result;}
  }
  return origServePhoto(src,maxDim,seq,a3,outW,outH);
