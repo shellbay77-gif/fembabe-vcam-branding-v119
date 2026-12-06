@@ -1109,11 +1109,11 @@ typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uin
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
  int r=src?galleryRotation():0;
- // 90/270: FemBabeCamFix (in the camera daemons) gives the rotated picture the right canvas; the cut is made in
- // the source's own orientation, so it uses the photo shape turned by 90 degrees.
+ // 90/270: served whole; FemBabeCamFix (in the camera daemons) gives the rotated picture the right canvas, and
+ // the photo shows the whole rotated picture like the preview does.
  double aspect=requestedPhotoAspect();
- if(src&&aspect>0){
-  CVPixelBufferRef filled=filledCopy(src,(r==90||r==270)?1.0/aspect:aspect);
+ if(src&&aspect>0&&r!=90&&r!=270){
+  CVPixelBufferRef filled=filledCopy(src,aspect);
   if(filled){uint64_t result=origServePhoto(filled,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(filled);return result;}
  }
  return origServePhoto(src,maxDim,seq,a3,outW,outH);
