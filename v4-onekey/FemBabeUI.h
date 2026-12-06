@@ -416,8 +416,8 @@ static void themeView(UIView *v){
    NSString *title=[brandText(label.attributedText.string?:old) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
    if([title.lowercaseString hasPrefix:@"fembabe"]&&title.length<36&&CGRectGetMinY(label.frame)<50){
     if(object_getClass(label)==UILabel.class)object_setClass(label,FemBabeTitleLabel.class);
-    label.attributedText=nil;label.text=@"FemBabe 📷 🤍";
-    for(UIView *child in label.subviews)if([child isKindOfClass:UIImageView.class])child.hidden=YES;
+    NSAttributedString *a=label.attributedText,*clean=legacyFreeAttributed(a);
+    if(a&&clean!=a)label.attributedText=clean;
     old=label.text;
    }
    if(old){NSString *updated=brandText(old);if(![old isEqualToString:updated])label.text=updated;
@@ -953,17 +953,12 @@ static NSAttributedString *legacyFreeAttributed(NSAttributedString *text){
  BOOL legacyName=[raw rangeOfString:@"vcam" options:NSCaseInsensitiveSearch].location!=NSNotFound;
  BOOL symbols=[raw rangeOfString:@"\uFFFC"].location!=NSNotFound;
  if(!legacyName&&!symbols)return text;
- // Native panel header: "<name> [camera symbol] [crown symbol]" (name is Fembabe or the legacy name).
- // Replace it whole with the FemBabe title, keeping the native font and colour.
- if(symbols&&text.length<36){
-  NSString *name=[[[raw stringByReplacingOccurrencesOfString:@"\uFFFC" withString:@""] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
-  if([name isEqualToString:@"fembabe"]||[name isEqualToString:[@"lord" stringByAppendingString:@"vcam"]]){
-   NSMutableDictionary *attrs=[[text attributesAtIndex:0 effectiveRange:NULL] mutableCopy];
-   [attrs removeObjectForKey:NSAttachmentAttributeName];
-   return [[NSAttributedString alloc]initWithString:@"FemBabe 📷 🤍" attributes:attrs];
-  }
- }
  NSMutableAttributedString *m=[text mutableCopy];
+ // Native panel header: "<name> [camera symbol] [crown symbol]". Keep it as the native code draws it
+ // (font + camera symbol) so a native rebuild looks identical; only normalise the name here, the crown
+ // attachment becomes the heart below.
+ if(symbols&&text.length<36)
+  [m.mutableString replaceOccurrencesOfString:@"fembabe" withString:@"FemBabe" options:NSCaseInsensitiveSearch range:NSMakeRange(0,m.length)];
  NSString *legacy=[@"lord" stringByAppendingString:@"vcam"];
  for(NSString *prefix in @[@"https://www.",@"https://",@"http://www.",@"http://",@"www.",@""]){
   NSString *host=[NSString stringWithFormat:@"%@%@.com",prefix,legacy];
@@ -977,7 +972,7 @@ static NSAttributedString *legacyFreeAttributed(NSAttributedString *text){
    [m addAttribute:NSAttachmentAttributeName value:heart range:range];
   }
  }];
- return m;
+ return [m isEqualToAttributedString:text]?text:m;
 }
 static IMP origLabelText,origLabelAttr,origButtonTitle,origButtonAttr;
 static void labelSetText(UILabel *self,SEL cmd,NSString *t){((void(*)(id,SEL,id))origLabelText)(self,cmd,legacyFree(t));}
