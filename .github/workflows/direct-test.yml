@@ -13,7 +13,7 @@ jobs:
         run: |
           fail=0
           for v in roothide rootless rootfull; do
-            for s in fresh reinstall remove from087 foreignlink conflictlink nosubstrate; do
+            for s in fresh reinstall remove from087 from088 from088_purge bug088 noellekitdir foreignlink conflictlink nosubstrate; do
               [ $v = roothide ] && case $s in foreignlink|conflictlink|nosubstrate) continue;; esac
               docker run --rm -v "$PWD:/w" ubuntu:24.04 bash /w/tests/direct/run.sh $v $s || fail=1
             done

@@ -5,7 +5,8 @@
 # rootful -> no /var/jb (preinst must create it). launchctl/killall are stubs; dpkg --print-architecture is faked.
 set -u
 V=$1; S=$2; D=/w/tests/direct/debs
-NEW=$D/fembabe_4.0.88_universal.deb
+NEW=$D/fembabe_4.0.89_universal.deb
+BAD088=$D/fembabe_4.0.88_universal.deb
 PASS=0; FAIL=0
 ok() { echo "  PASS $*"; PASS=$((PASS+1)); }
 bad() { echo "  FAIL $*"; FAIL=$((FAIL+1)); }
@@ -37,8 +38,24 @@ case $V in
   roothide) echo iphoneos-arm64e > /tmp/fake-arch; ln -s / /var/jb; printf '#!/bin/bash\necho /.\n' > /usr/local/bin/jbroot; chmod +x /usr/local/bin/jbroot; R=/. ;;
   rootfull) echo iphoneos-arm > /tmp/fake-arch; R="" ;;
 esac
-substrate() { mkdir -p "${R:-}/Library/Frameworks/CydiaSubstrate.framework"; echo s > "${R:-}/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"; }
-[ "$S" != nosubstrate ] && { [ $V = rootless ] && { mkdir -p /opt/procursus/Library/Frameworks/CydiaSubstrate.framework; echo s > /opt/procursus/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate; } || substrate; }
+# Fake ElleKit laid out like the real one: DynamicLibraries is a LINK to usr/lib/TweakInject, with a tweak in it.
+#   RootHide lists it as /Library/..., rootless/rootful-with-/var/jb list it as /var/jb/... or /...
+EP=""; [ $V = rootless ] && EP=/var/jb
+mkellekit() {   # $1 = 1 with CydiaSubstrate, 0 without
+    local t; t=$(mktemp -d); mkdir -p "$t/DEBIAN" "$t$EP/usr/lib/TweakInject" "$t$EP/Library/MobileSubstrate"
+    ln -s "$EP/usr/lib/TweakInject" "$t$EP/Library/MobileSubstrate/DynamicLibraries"
+    echo tweak > "$t$EP/usr/lib/TweakInject/OtherTweak.dylib"; echo '{}' > "$t$EP/usr/lib/TweakInject/OtherTweak.plist"
+    mkdir -p "$t$EP/usr/libexec"
+    if [ "$1" = 1 ]; then mkdir -p "$t$EP/Library/Frameworks/CydiaSubstrate.framework"; echo s > "$t$EP/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"; fi
+    printf 'Package: ellekit\nVersion: 1.2-3\nArchitecture: all\nMaintainer: test\nDescription: fake ellekit\n' > "$t/DEBIAN/control"
+    dpkg-deb -b "$t" /tmp/ellekit.deb >/dev/null && dpkg -i --force-architecture /tmp/ellekit.deb >/dev/null 2>&1 || { echo "    fake ellekit install failed"; dpkg -i --force-architecture /tmp/ellekit.deb; }
+}
+if [ "$S" = nosubstrate ]; then mkellekit 0; else mkellekit 1; fi
+ellekit_intact() {
+    local v; v=$(dpkg --verify ellekit 2>&1)
+    [ -z "$v" ] && [ -L "$R/Library/MobileSubstrate/DynamicLibraries" ] && [ -f "$R/usr/lib/TweakInject/OtherTweak.dylib" ] && return 0
+    echo "    ellekit damaged: ${v:-link/tweak missing}"; return 1
+}
 TW="${R}/Library/MobileSubstrate/DynamicLibraries"; LE="${R}/usr/libexec"
 inst() { dpkg -i --force-depends --force-architecture "$1" > /tmp/out.log 2>&1; local rc=$?; return $rc; }
 allfiles() { local f; for f in $FILES; do [ -f "$R/$f" ] || { echo "    missing $R/$f"; return 1; }; done; }
@@ -120,6 +137,31 @@ nosubstrate)
   grep -q 'CydiaSubstrate.framework not found' /tmp/out.log && ok "clear message" || bad "message"
   [ ! -L "$TW/.jbroot" ] && [ ! -L "$LE/.jbroot" ] && ok "links rolled back" || bad "links left"
   ;;
+bug088)   # reproduce the 4.0.88 bug: removing it must damage ElleKit on RootHide (proves this test can see it)
+  inst $BAD088 >/dev/null; dpkg -r com.apple.avservicesd.roothide >/dev/null 2>&1
+  if ellekit_intact >/dev/null; then echo "  INFO 4.0.88 removal left ElleKit intact on $V"; [ $V = roothide ] && bad "expected the 4.0.88 bug to reproduce on roothide" || ok "4.0.88 harmless on $V (same path strings as ElleKit)"
+  else ok "REPRODUCED: removing 4.0.88 damages ElleKit on $V (the test detects the bug)"; fi
+  ;;
+from088)   # someone who installed 4.0.88 upgrades to 4.0.89, then removes it: ElleKit must survive both
+  inst $BAD088 >/dev/null; ellekit_intact >/dev/null && ok "4.0.88 installed" || bad "setup"
+  inst $NEW && ok "upgrade 4.0.88 -> 4.0.89 exit 0" || { bad "upgrade failed"; cat /tmp/out.log; }
+  ellekit_intact && ok "ElleKit intact after upgrade" || bad "ElleKit damaged by upgrade"
+  allfiles && ok "all files present" || bad "files"
+  dpkg -r com.apple.avservicesd.roothide > /tmp/out.log 2>&1 && ok "remove exit 0" || bad "remove"
+  nofiles && ok "files removed" || bad "files left"
+  ;;
+from088_purge)
+  inst $BAD088 >/dev/null; inst $NEW >/dev/null || bad "upgrade"; dpkg -P com.apple.avservicesd.roothide > /tmp/out.log 2>&1 && ok "purge exit 0" || bad "purge"
+  nofiles && ok "files removed" || bad "files left"
+  ;;
+noellekitdir)  # tweak folder missing -> refuse before unpacking anything
+  dpkg -r ellekit >/dev/null 2>&1; rm -rf "$R/Library/MobileSubstrate" 2>/dev/null
+  inst $NEW && bad "install should fail" || ok "install refused"
+  grep -q 'Install or reinstall ElleKit' /tmp/out.log && ok "clear message" || { bad "message"; cat /tmp/out.log; }
+  nofiles && ok "nothing unpacked" || bad "files unpacked"
+  mkellekit 1
+  ;;
 esac
+if [ "$S" != bug088 ]; then ellekit_intact && ok "ElleKit intact (dpkg --verify clean, DynamicLibraries link + other tweak present)" || bad "ELLEKIT DAMAGED"; fi
 echo "RESULT $V/$S: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

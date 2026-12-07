@@ -59,12 +59,13 @@ new_ctl = out.getvalue()
 
 out = io.BytesIO()
 with tarfile.open(fileobj=out, mode='w:xz', format=tarfile.GNU_FORMAT) as t:
-    t.addfile(ti('.', kind=tarfile.DIRTYPE, mode=0o755))
-    t.addfile(ti('./var', kind=tarfile.DIRTYPE, mode=0o755))
-    t.addfile(ti('./var/jb', kind=tarfile.DIRTYPE, mode=0o755))
+    # FILES ONLY, no directory entries. Every folder we write into is shared (ElleKit's DynamicLibraries, which on
+    # RootHide is a link to /usr/lib/TweakInject, and usr/libexec). If dpkg listed them as ours, removing or upgrading
+    # this package could delete them: on RootHide the same folders are listed by ElleKit under other path strings
+    # (/Library/... vs /var/jb/Library/...), so dpkg does not see them as shared. 4.0.88 deleted ElleKit's link that way.
     for m, v in data_items:
+        if not m.isfile(): continue
         p = m.name.removeprefix('./').rstrip('/')
-        if p in ('', '.'): continue
         n = copy.copy(m); n.name = './var/jb/' + p
         t.addfile(n, io.BytesIO(v) if v is not None else None)
 new_dat = out.getvalue()
