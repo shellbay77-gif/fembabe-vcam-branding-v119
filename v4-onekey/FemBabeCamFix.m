@@ -30,6 +30,34 @@
 typedef void *(*TransformFn)(void *, uint64_t, uint64_t, uint64_t, uint64_t, void *, void *, double, double);
 typedef uint64_t (*RenderFn)(void *, void *, uint64_t, uint64_t);
 
+// Offsets inside VCCamGraph.dylib for the slice this dylib runs against. The shipped VCCamGraph is fat; the arm64
+// slice has the same functions in the same order, located by matching the arm64e functions instruction by instruction.
+#if __arm64e__
+#define OFF_TRANSFORM 0xe964
+#define OFF_RENDER 0xb82c
+#define OFF_TRANSFORM_CALL 0xa848
+#define OFF_RENDER_CALL 0xa86c
+#define OFF_FALLBACK_CALL 0xa9b8
+static const uint8_t transformStart[12] = {0x7f, 0x23, 0x03, 0xd5, 0xef, 0x3b, 0xb6, 0x6d, 0xed, 0x33, 0x01, 0x6d};
+static const uint8_t renderStart[12] = {0x7f, 0x23, 0x03, 0xd5, 0xff, 0x43, 0x04, 0xd1, 0xef, 0x3b, 0x07, 0x6d};
+static const uint8_t transformCall[4] = {0x47, 0x10, 0x00, 0x94};
+static const uint8_t renderCall[4] = {0xf0, 0x03, 0x00, 0x94};
+static const uint8_t fallbackRenderCall[4] = {0x9d, 0x03, 0x00, 0x94};
+#else
+#define OFF_TRANSFORM 0xe84c
+#define OFF_RENDER 0xb81c
+#define OFF_TRANSFORM_CALL 0xa860
+#define OFF_RENDER_CALL 0xa884
+#define OFF_FALLBACK_CALL 0xa9cc
+static const uint8_t transformStart[12] = {0xef, 0x3b, 0xb6, 0x6d, 0xed, 0x33, 0x01, 0x6d, 0xeb, 0x2b, 0x02, 0x6d};
+static const uint8_t renderStart[12] = {0xff, 0x43, 0x04, 0xd1, 0xef, 0x3b, 0x07, 0x6d, 0xed, 0x33, 0x08, 0x6d};
+static const uint8_t transformCall[4] = {0xfb, 0x0f, 0x00, 0x94};
+static const uint8_t renderCall[4] = {0xe6, 0x03, 0x00, 0x94};
+static const uint8_t fallbackRenderCall[4] = {0x94, 0x03, 0x00, 0x94};
+#endif
+#define RET_TRANSFORM (OFF_TRANSFORM_CALL + 4)
+#define RET_RENDER (OFF_RENDER_CALL + 4)
+
 static uintptr_t vcBase;
 static TransformFn origTransform;
 static RenderFn origRender;
@@ -56,7 +84,7 @@ static int framePreviewRotation(void) {
 
 static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width, uint64_t height, void *x5,
                            void *settings, double sourceWidth, double sourceHeight) {
-    if (returnAddress(__builtin_return_address(0)) == vcBase + 0xa84c) {
+    if (returnAddress(__builtin_return_address(0)) == vcBase + RET_TRANSFORM) {
         swapNextRender = 0;
         if (settings) {
             // Correct the stale served-photo rotation with the preview's current rotation.
@@ -76,7 +104,7 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
 static uint64_t renderHook(void *destination, void *image, uint64_t width, uint64_t height) {
     uintptr_t caller = returnAddress(__builtin_return_address(0));
     // 90/270: match the camera's swapped canvas so its own draw (and the picture's orientation) stay correct.
-    if (swapNextRender && caller == vcBase + 0xa870) {
+    if (swapNextRender && caller == vcBase + RET_RENDER) {
         uint64_t t = width; width = height; height = t;
         swapNextRender = 0;
     }
@@ -88,7 +116,7 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
     // the fill directly sidesteps that entirely and leaves the live preview untouched.
     // Only the gallery still-photo composer (0xa870). NOT the live/fallback path (0xa9bc) — that drives the live
     // preview and USB mode, and redrawing there blacked out USB.
-    if (caller == vcBase + 0xa870 && destination && image) {
+    if (caller == vcBase + RET_RENDER && destination && image) {
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
         if (dw >= 2000 && dh >= 2000) {
             CIImage *img = (__bridge CIImage *)image;
@@ -121,21 +149,16 @@ static void imageAdded(const struct mach_header *header, intptr_t slide) {
     if (!dladdr(header, &info) || !info.dli_fname || !strstr(info.dli_fname, "/VCCamGraph.dylib")) return;
     uintptr_t base = (uintptr_t)header;
     // Only the exact VCCamGraph build shipped in this package: check both functions and both call sites.
-    static const uint8_t transformStart[12] = {0x7f, 0x23, 0x03, 0xd5, 0xef, 0x3b, 0xb6, 0x6d, 0xed, 0x33, 0x01, 0x6d};
-    static const uint8_t renderStart[12] = {0x7f, 0x23, 0x03, 0xd5, 0xff, 0x43, 0x04, 0xd1, 0xef, 0x3b, 0x07, 0x6d};
-    static const uint8_t transformCall[4] = {0x47, 0x10, 0x00, 0x94};
-    static const uint8_t renderCall[4] = {0xf0, 0x03, 0x00, 0x94};
-    static const uint8_t fallbackRenderCall[4] = {0x9d, 0x03, 0x00, 0x94};
-    if (!bytesMatch(base + 0xe964, transformStart, sizeof transformStart) ||
-        !bytesMatch(base + 0xb82c, renderStart, sizeof renderStart) ||
-        !bytesMatch(base + 0xa848, transformCall, sizeof transformCall) ||
-        !bytesMatch(base + 0xa86c, renderCall, sizeof renderCall) ||
-        !bytesMatch(base + 0xa9b8, fallbackRenderCall, sizeof fallbackRenderCall)) return;
+    if (!bytesMatch(base + OFF_TRANSFORM, transformStart, sizeof transformStart) ||
+        !bytesMatch(base + OFF_RENDER, renderStart, sizeof renderStart) ||
+        !bytesMatch(base + OFF_TRANSFORM_CALL, transformCall, sizeof transformCall) ||
+        !bytesMatch(base + OFF_RENDER_CALL, renderCall, sizeof renderCall) ||
+        !bytesMatch(base + OFF_FALLBACK_CALL, fallbackRenderCall, sizeof fallbackRenderCall)) return;
     void (*hookFunction)(void *, void *, void **) = (void (*)(void *, void *, void **))dlsym(RTLD_DEFAULT, "MSHookFunction");
     if (!hookFunction) return;
     vcBase = base;
-    hookFunction((void *)(base + 0xe964), (void *)transformHook, (void **)&origTransform);
-    hookFunction((void *)(base + 0xb82c), (void *)renderHook, (void **)&origRender);
+    hookFunction((void *)(base + OFF_TRANSFORM), (void *)transformHook, (void **)&origTransform);
+    hookFunction((void *)(base + OFF_RENDER), (void *)renderHook, (void **)&origRender);
 }
 
 __attribute__((constructor)) static void init(void) {

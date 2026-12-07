@@ -1101,10 +1101,20 @@ static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
 }
 // Photo shape the camera asked for: AVServicesd's shared request record ('1DCC', v1) at *(base+0x28bde0):
 // +0x18 width, +0x1c height, +0x20 portrait flag. Returns width/height of the photo as seen upright.
+// AVServicesd offsets per slice (the shipped AVServicesd is fat; arm64 matched to arm64e instruction by instruction).
+#if __arm64e__
+#define AVS_SERVE_PHOTO 0xa5e8c
+#define AVS_DEMAND_RECORD 0x28bde0
+static const uint8_t servePhotoPrologue[12]={0x7f,0x23,0x03,0xd5,0xff,0xc3,0x01,0xd1,0xfc,0x6f,0x01,0xa9};
+#else
+#define AVS_SERVE_PHOTO 0xa21c8
+#define AVS_DEMAND_RECORD 0x27bde0
+static const uint8_t servePhotoPrologue[12]={0xff,0xc3,0x01,0xd1,0xfc,0x6f,0x01,0xa9,0xfa,0x67,0x02,0xa9};
+#endif
 static const uint8_t *shutterAvsBase;
 static double requestedPhotoAspect(void){
  if(!shutterAvsBase)return 0;
- const uint8_t *demand=*(const uint8_t * const *)(shutterAvsBase+0x28bde0);
+ const uint8_t *demand=*(const uint8_t * const *)(shutterAvsBase+AVS_DEMAND_RECORD);
  if(!demand||*(const uint32_t *)demand!=0x43434431||*(const uint32_t *)(demand+4)!=1)return 0;
  uint32_t w=*(const uint32_t *)(demand+0x18),h=*(const uint32_t *)(demand+0x1c),portrait=*(const uint32_t *)(demand+0x20);
  if(w<2||h<2)return 0;
@@ -1156,9 +1166,8 @@ static void installShutterRotationFix(const void *avsBase){
  Method set=overlay?class_getInstanceMethod(overlay,sel_registerName("setCurrentRotation:")):NULL;
  if(!get||!set)return;
  // Only hook the exact AVServicesd build this package ships: check the function prologue first.
- const uint8_t *target=(const uint8_t *)avsBase+0xa5e8c;
- static const uint8_t prologue[12]={0x7f,0x23,0x03,0xd5,0xff,0xc3,0x01,0xd1,0xfc,0x6f,0x01,0xa9};
- if(memcmp(target,prologue,sizeof prologue)!=0)return;
+ const uint8_t *target=(const uint8_t *)avsBase+AVS_SERVE_PHOTO;
+ if(memcmp(target,servePhotoPrologue,sizeof servePhotoPrologue)!=0)return;
  void (*hookFunction)(void *,void *,void **)=(void(*)(void *,void *,void **))dlsym(RTLD_DEFAULT,"MSHookFunction");
  if(!hookFunction)return;
  done=YES;

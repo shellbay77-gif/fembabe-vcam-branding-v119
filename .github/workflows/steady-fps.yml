@@ -16,7 +16,7 @@ jobs:
           "$RUNNER_TEMP/gate_test"
       - name: Compile signed arm64e dylib
         run: |
-          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -Wall -Werror -dynamiclib \
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -Wall -Werror -dynamiclib \
             -install_name @rpath/FemBabeSteadyFPS.dylib \
             -framework Foundation -framework AVFoundation -framework CoreMedia \
             steady-fps/FemBabeSteadyFPS.m -o FemBabeSteadyFPS.dylib
