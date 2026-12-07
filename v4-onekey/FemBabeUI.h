@@ -21,7 +21,7 @@ static UIColor *neutralButton(void){return [UIColor colorWithDisplayP3Red:0.30 g
 static UIColor *resetButton(void){return [UIColor colorWithDisplayP3Red:0.95 green:0.30 blue:0.62 alpha:1];}   // vibrant pink, Display P3 like the green
 // "Open FemBabe bot": lime green, white text stays readable (~3:1).
 static UIColor *limeButton(void){return actionBlue();}
-static UIColor *bubbleOutline(void){return [UIColor colorWithDisplayP3Red:0.35 green:0.95 blue:1.0 alpha:1];}   // bright neon baby blue (wide gamut), brighter than the bubble fill so the outline pops
+static UIColor *bubbleOutline(void){return [UIColor colorWithDisplayP3Red:0.72 green:0.28 blue:1.0 alpha:1];}   // bright neon purple (wide gamut) outline
 __attribute__((unused)) static UIColor *buttonOutline(void){return [UIColor colorWithDisplayP3Red:0.70 green:0.52 blue:1.0 alpha:1];}   // light purple (legacy, superseded by light-blue/green bubble borders)
 // Bubble borders: light blue on every bubble, neon green on the pink (Disable / Logout) bubbles.
 static UIColor *neonGreenOutline(void){return [UIColor colorWithDisplayP3Red:0.22 green:1.0 blue:0.35 alpha:1];}
