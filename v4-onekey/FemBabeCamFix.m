@@ -81,18 +81,22 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
         uint64_t t = width; width = height; height = t;
         swapNextRender = 0;
     }
-    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image && width > 1 && height > 1) {
+    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image) {
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
-        if (dw > 1 && dh > 1) {
-            double target = (double)dw / dh, source = (double)width / height, mismatch = fabs(source - target) / target;
+        // Anchor the crop to the image's real content rect: after a 90/270 rotation the image's origin is no longer
+        // (0,0), so cropping by width/height alone pushes the picture into a corner. The extent gives the true box.
+        CGRect ext = [(__bridge CIImage *)image extent];
+        double cw = ext.size.width, ch = ext.size.height;
+        if (dw > 1 && dh > 1 && cw >= 2 && ch >= 2 && !isinf(cw) && !isinf(ch)) {
+            double target = (double)dw / dh, source = cw / ch, mismatch = fabs(source - target) / target;
             if (mismatch > 0.02) {
-                uint64_t w = width, h = height;
-                if (source > target) w = (uint64_t)llround(height * target); else h = (uint64_t)llround(width / target);
-                w &= ~(uint64_t)1; h &= ~(uint64_t)1;
-                if (w > 1 && h > 1) {
-                    CGFloat dx = floor((width - w) / 2.0), dy = floor((height - h) / 2.0);
+                double w = cw, h = ch;
+                if (source > target) w = ch * target; else h = cw / target;
+                double dx = ext.origin.x + (cw - w) / 2.0, dy = ext.origin.y + (ch - h) / 2.0;
+                uint64_t rw = (uint64_t)llround(w) & ~(uint64_t)1, rh = (uint64_t)llround(h) & ~(uint64_t)1;
+                if (rw > 1 && rh > 1) {
                     CIImage *moved = [(__bridge CIImage *)image imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx, -dy)];
-                    if (moved) return origRender(destination, (__bridge void *)moved, w, h);
+                    if (moved) return origRender(destination, (__bridge void *)moved, rw, rh);
                 }
             }
         }
