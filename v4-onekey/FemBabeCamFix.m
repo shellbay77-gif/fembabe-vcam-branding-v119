@@ -10,7 +10,7 @@
 //
 // Black side bars: the same render step fits the picture inside the photo and fills the rest with black. The
 // preview instead fills the frame when the shapes are close (a 2:3 or 9:16 picture in a 3:4 photo). For both
-// photo paths (composer +0xa680 and live-frame fallback +0xa970), an unrotated picture of any shape (fill-crop)
+// photo paths (composer +0xa680 and live-frame fallback +0xa970), an unrotated picture whose shape is within 35%
 // of the photo's is cut (centred) to the photo's shape before the render, so the photo matches the preview.
 //
 // Wrong rotation: the rotation the transform applies comes from the served photo record (settings+8), which is
@@ -76,30 +76,23 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
 static uint64_t renderHook(void *destination, void *image, uint64_t width, uint64_t height) {
     uintptr_t caller = returnAddress(__builtin_return_address(0));
     if (swapNextRender && caller == vcBase + 0xa870) {
-        // 90/270: the picture is rotated, so the canvas dims are swapped. Fall through to the same fill-crop
-        // below so the rotated picture also fills the photo (no side bars), matching the preview.
         uint64_t t = width; width = height; height = t;
         swapNextRender = 0;
+        return origRender(destination, image, width, height);
     }
-    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image) {
+    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image && width > 1 && height > 1) {
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
-        // origRender fits the image's whole extent into the target box, so to fill (not fit) we must actually crop
-        // the image's extent to the destination's aspect, centred. Shifting alone left the full square to be fitted,
-        // which is where the bars came from. imageByCroppingToRect shrinks the extent so the fit becomes a fill.
-        CGRect ext = [(__bridge CIImage *)image extent];
-        double cw = ext.size.width, ch = ext.size.height;
-        if (dw > 1 && dh > 1 && cw >= 2 && ch >= 2 && !isinf(cw) && !isinf(ch)) {
-            double target = (double)dw / dh, source = cw / ch, mismatch = fabs(source - target) / target;
-            if (mismatch > 0.02) {
-                double w = cw, h = ch;
-                if (source > target) w = ch * target; else h = cw / target;
-                double ox = ext.origin.x + (cw - w) / 2.0, oy = ext.origin.y + (ch - h) / 2.0;
-                // Crop to the destination aspect, then move the crop back to origin (0,0). render is told the crop's
-                // real size (w,h) as the source dims, so it scales the crop up to exactly fill the destination.
-                CIImage *cropped = [[(__bridge CIImage *)image imageByCroppingToRect:CGRectMake(ox, oy, w, h)]
-                                    imageByApplyingTransform:CGAffineTransformMakeTranslation(-ox, -oy)];
-                uint64_t rw = (uint64_t)llround(w), rh = (uint64_t)llround(h);
-                if (cropped && rw > 1 && rh > 1) return origRender(destination, (__bridge void *)cropped, rw, rh);
+        if (dw > 1 && dh > 1) {
+            double target = (double)dw / dh, source = (double)width / height, mismatch = fabs(source - target) / target;
+            if (mismatch > 0.02 && mismatch < 0.35) {
+                uint64_t w = width, h = height;
+                if (source > target) w = (uint64_t)llround(height * target); else h = (uint64_t)llround(width / target);
+                w &= ~(uint64_t)1; h &= ~(uint64_t)1;
+                if (w > 1 && h > 1) {
+                    CGFloat dx = floor((width - w) / 2.0), dy = floor((height - h) / 2.0);
+                    CIImage *moved = [(__bridge CIImage *)image imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx, -dy)];
+                    if (moved) return origRender(destination, (__bridge void *)moved, w, h);
+                }
             }
         }
     }
