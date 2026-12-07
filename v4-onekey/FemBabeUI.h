@@ -22,7 +22,18 @@ static UIColor *resetButton(void){return [UIColor colorWithDisplayP3Red:0.95 gre
 // "Open FemBabe bot": lime green, white text stays readable (~3:1).
 static UIColor *limeButton(void){return actionBlue();}
 static UIColor *bubbleOutline(void){return [UIColor colorWithRed:0.40 green:0.79 blue:1.0 alpha:0.9];}
-static UIColor *buttonOutline(void){return [UIColor colorWithDisplayP3Red:0.70 green:0.52 blue:1.0 alpha:1];}   // light purple: same family as the panel, visible against it
+__attribute__((unused)) static UIColor *buttonOutline(void){return [UIColor colorWithDisplayP3Red:0.70 green:0.52 blue:1.0 alpha:1];}   // light purple (legacy, superseded by light-blue/green bubble borders)
+// Bubble borders: light blue on every bubble, neon green on the pink (Disable / Logout) bubbles.
+static UIColor *neonGreenOutline(void){return [UIColor colorWithDisplayP3Red:0.22 green:1.0 blue:0.35 alpha:1];}
+static BOOL fillIsPink(UIColor *fill){
+ if(!fill)return NO;
+ CGFloat r=0,g=0,b=0,a=0;
+ if(![fill getRed:&r green:&g blue:&b alpha:&a])return NO;
+ return r>0.80&&g<0.50&&b>0.45&&b<0.82;   // the vibrant pink of resetButton
+}
+static CGColorRef pillBorderColor(UIColor *fill){
+ return fillIsPink(fill)?neonGreenOutline().CGColor:bubbleOutline().CGColor;
+}
 // Floating bubble fill while Gallery mode is active (light blue instead of purple).
 static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:178.0/255 blue:245.0/255 alpha:1];}
 // Native AVSPreferencePanel.menuMode: 1 = USB (isUSBMode), 2 = Gallery (switchToGallery).
@@ -248,7 +259,7 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
   [readable addAttribute:NSForegroundColorAttributeName value:(state.unsignedIntegerValue==UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor) range:NSMakeRange(0,readable.length)];
   [button setAttributedTitle:readable forState:state.unsignedIntegerValue];
  }}
- button.layer.borderColor=buttonOutline().CGColor;button.layer.borderWidth=1;
+ button.layer.borderColor=pillBorderColor(fill);button.layer.borderWidth=1;
  // No title shadow (removed at user request); clears any shadow set by 4.0.38.
 
  button.titleLabel.layer.shadowColor=UIColor.blackColor.CGColor;button.titleLabel.layer.shadowOffset=CGSizeMake(0,1);
@@ -294,7 +305,7 @@ static BOOL isDisableButton(UIButton *button){
 }
 // The native panel drops the outline (and fades Connected) on selected buttons; keep both on every button.
 static void keepOutline(UIButton *button){
- CGColorRef outline=buttonOutline().CGColor;
+ CGColorRef outline=pillBorderColor(button.backgroundColor);
  if(button.layer.borderWidth!=1)button.layer.borderWidth=1;
  if(!CGColorEqualToColor(button.layer.borderColor,outline))button.layer.borderColor=outline;
  if(isConnectButton(button)&&button.alpha<1)button.alpha=1;
@@ -630,7 +641,7 @@ static void layoutActivationButtons(id owner){
   UIColor *fill=button==activate?limeButton():neutralButton();
   objc_setAssociatedObject(button,&fixedFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   applyButtonFill(button,fill);
-  button.layer.cornerRadius=22;button.layer.borderWidth=1;button.layer.borderColor=buttonOutline().CGColor;button.clipsToBounds=YES;
+  button.layer.cornerRadius=22;button.layer.borderWidth=1;button.layer.borderColor=pillBorderColor(fill);button.clipsToBounds=YES;
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
   [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
   [button setTitle:button==activate?@"Activate key":@"Open FemBabe bot" forState:UIControlStateNormal];
