@@ -86,7 +86,9 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
     // ourselves scaled to FILL the buffer (crop the overflow, centred) so there are no black side bars. The
     // camera's own draw fits-with-bars and its scaling is driven by an internal rect we don't control; drawing
     // the fill directly sidesteps that entirely and leaves the live preview untouched.
-    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image) {
+    // Only the gallery still-photo composer (0xa870). NOT the live/fallback path (0xa9bc) — that drives the live
+    // preview and USB mode, and redrawing there blacked out USB.
+    if (caller == vcBase + 0xa870 && destination && image) {
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
         if (dw >= 2000 && dh >= 2000) {
             CIImage *img = (__bridge CIImage *)image;
