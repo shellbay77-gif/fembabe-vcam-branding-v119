@@ -145,6 +145,7 @@ bug088)   # reproduce the 4.0.88 bug: removing it must damage ElleKit on RootHid
 from088)   # someone who installed 4.0.88 upgrades to 4.0.89, then removes it: ElleKit must survive both
   inst $BAD088 >/dev/null; ellekit_intact >/dev/null && ok "4.0.88 installed" || bad "setup"
   inst $NEW && ok "upgrade 4.0.88 -> 4.0.89 exit 0" || { bad "upgrade failed"; cat /tmp/out.log; }
+  grep -E "saved ElleKit|restored" /tmp/out.log | sed "s/^/    /"
   ellekit_intact && ok "ElleKit intact after upgrade" || bad "ElleKit damaged by upgrade"
   allfiles && ok "all files present" || bad "files"
   dpkg -r com.apple.avservicesd.roothide > /tmp/out.log 2>&1 && ok "remove exit 0" || bad "remove"
@@ -155,7 +156,7 @@ from088_purge)
   nofiles && ok "files removed" || bad "files left"
   ;;
 noellekitdir)  # tweak folder missing -> refuse before unpacking anything
-  dpkg -r ellekit >/dev/null 2>&1; rm -rf "$R/Library/MobileSubstrate" 2>/dev/null
+  rm -f "$R/Library/MobileSubstrate/DynamicLibraries"; rm -rf "$R/Library/MobileSubstrate"   # ElleKit folder gone (as on the broken phone)
   inst $NEW && bad "install should fail" || ok "install refused"
   grep -q 'Install or reinstall ElleKit' /tmp/out.log && ok "clear message" || { bad "message"; cat /tmp/out.log; }
   nofiles && ok "nothing unpacked" || bad "files unpacked"

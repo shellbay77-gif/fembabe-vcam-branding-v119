@@ -20,28 +20,17 @@ case "$1" in
         for d in /var/jb/Library/MobileSubstrate/DynamicLibraries /var/jb/usr/libexec; do
             [ -d "$d" ] || { echo "[FemBabe] ERROR: $d is missing. Install or reinstall ElleKit (it provides the tweak folder), then retry."; exit 1; }
         done
-        # Upgrading: earlier versions listed folders (4.0.88: the shared tweak folders; 4.0.77-4.0.87: their staging
-        # folders) and versions up to 4.0.76 listed the same files without /var/jb. Remove every folder line, and the
-        # pre-4.0.77 file lines, from the old file list so dpkg can never delete a shared folder or an aliased file.
-        if [ "$1" = upgrade ]; then
-            for a in "${DPKG_ADMINDIR:-}" /var/lib/dpkg /var/jb/var/lib/dpkg; do
-                L="$a/info/com.apple.avservicesd.roothide.list"
-                if [ -n "$a" ] && [ -f "$L" ]; then
-                    old076=0; [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 4.0.77 2>/dev/null && old076=1
-                    : > "$L.fembabe" || { echo "[FemBabe] ERROR: could not write $L.fembabe"; exit 1; }
-                    while IFS= read -r p; do
-                        [ -d "$p" ] && continue                       # any folder (also links to folders)
-                        case "$p" in /.|/var|/var/jb|*/) continue ;; esac
-                        if [ "$old076" = 1 ]; then
-                            case "$p" in /Library/MobileSubstrate/*|/usr/libexec/avfsupportd) continue ;; esac
-                        fi
-                        printf '%s\n' "$p" >> "$L.fembabe"
-                    done < "$L"
-                    mv -f "$L.fembabe" "$L" || { echo "[FemBabe] ERROR: could not update $L"; exit 1; }
-                    echo "[FemBabe] upgrade from ${2:-?}: old file list reduced to plain files"
-                    break
-                fi
-            done
+        # Upgrading from 4.0.88 (it listed the shared tweak folders under /var/jb/...): dpkg has already read that list,
+        # so on RootHide/rootful it will delete ElleKit's DynamicLibraries link (and /var/jb -> /) as "obsolete" during this
+        # upgrade. Our new files are already written through the link into ElleKit's real folder by then. Remember the
+        # link target here; postinst puts it back exactly.
+        if [ "$1" = upgrade ] && [ -n "${2:-}" ] && dpkg --compare-versions "$2" eq 4.0.88 2>/dev/null; then
+            t=/var/jb/Library/MobileSubstrate/DynamicLibraries
+            if [ -L "$t" ]; then
+                mkdir -p /var/jb/var/lib 2>/dev/null
+                readlink "$t" > /var/jb/var/lib/fembabe-tweaklink.saved || { echo "[FemBabe] ERROR: could not save $t"; exit 1; }
+                echo "[FemBabe] upgrade from 4.0.88: saved ElleKit tweak-folder link -> $(readlink "$t")"
+            fi
         fi
         ;;
 esac

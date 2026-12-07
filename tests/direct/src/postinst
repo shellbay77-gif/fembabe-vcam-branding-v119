@@ -54,6 +54,21 @@ echo "[FemBabe] jailbreak: $FB_VARIANT root='${FB_ROOT:-/}'"
 if [ "$FB_VARIANT" = roothide ]; then
     [ -n "$FB_ROOT" ] && [ -d "$FB_ROOT" ] || fb_fail 'RootHide detected but its jailbreak root could not be resolved'
 fi
+# Upgrade from 4.0.88 on RootHide/rootful: dpkg removed shared folders 4.0.88 had listed. Put them back exactly.
+if [ "$FB_VARIANT" != rootless ] && [ ! -e /var/jb ] && [ ! -L /var/jb ]; then
+    ln -s / /var/jb && echo "[FemBabe] restored /var/jb -> /"
+fi
+for _sv in "$FB_ROOT/var/lib/fembabe-tweaklink.saved" /var/jb/var/lib/fembabe-tweaklink.saved; do
+    [ -f "$_sv" ] || continue
+    _t=""; IFS= read -r _t < "$_sv"
+    _dl="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
+    if [ -n "$_t" ] && [ ! -e "$_dl" ] && [ ! -L "$_dl" ]; then
+        mkdir -p "$FB_ROOT/Library/MobileSubstrate" && ln -s "$_t" "$_dl" \
+            && echo "[FemBabe] restored ElleKit tweak-folder link $_dl -> $_t (removed by the 4.0.88 upgrade)" \
+            || fb_fail "could not restore $_dl -> $_t; reinstall ElleKit"
+    fi
+    rm -f "$_sv"
+done
 # dpkg wrote the files through /var/jb; they must now be visible in the jailbreak root the engine uses.
 for f in $FB_FILES; do
     [ -f "$FB_ROOT/$f" ] || fb_fail "$FB_ROOT/$f missing after unpack (/var/jb does not lead to the jailbreak root)"
