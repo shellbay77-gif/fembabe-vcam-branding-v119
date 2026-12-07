@@ -75,28 +75,37 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
 
 static uint64_t renderHook(void *destination, void *image, uint64_t width, uint64_t height) {
     uintptr_t caller = returnAddress(__builtin_return_address(0));
+    // 90/270: match the camera's swapped canvas so its own draw (and the picture's orientation) stay correct.
     if (swapNextRender && caller == vcBase + 0xa870) {
         uint64_t t = width; width = height; height = t;
         swapNextRender = 0;
-        return origRender(destination, image, width, height);
     }
-    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image && width > 1 && height > 1) {
+    // Let the camera draw as usual and keep its return value and side effects.
+    uint64_t result = origRender(destination, image, width, height);
+    // Then, for the full-size photo buffer only (the preview is smaller and already fills), redraw the picture
+    // ourselves scaled to FILL the buffer (crop the overflow, centred) so there are no black side bars. The
+    // camera's own draw fits-with-bars and its scaling is driven by an internal rect we don't control; drawing
+    // the fill directly sidesteps that entirely and leaves the live preview untouched.
+    if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image) {
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
-        if (dw > 1 && dh > 1) {
-            double target = (double)dw / dh, source = (double)width / height, mismatch = fabs(source - target) / target;
-            if (mismatch > 0.02 && mismatch < 0.35) {
-                uint64_t w = width, h = height;
-                if (source > target) w = (uint64_t)llround(height * target); else h = (uint64_t)llround(width / target);
-                w &= ~(uint64_t)1; h &= ~(uint64_t)1;
-                if (w > 1 && h > 1) {
-                    CGFloat dx = floor((width - w) / 2.0), dy = floor((height - h) / 2.0);
-                    CIImage *moved = [(__bridge CIImage *)image imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx, -dy)];
-                    if (moved) return origRender(destination, (__bridge void *)moved, w, h);
+        if (dw >= 2000 && dh >= 2000) {
+            CIImage *img = (__bridge CIImage *)image;
+            CGRect ext = [img extent];
+            double iw = ext.size.width, ih = ext.size.height;
+            if (iw >= 2 && ih >= 2 && !isinf(iw) && !isinf(ih)) {
+                double scale = fmax((double)dw / iw, (double)dh / ih);
+                double tx = ((double)dw - iw * scale) / 2.0 - ext.origin.x * scale;
+                double ty = ((double)dh - ih * scale) / 2.0 - ext.origin.y * scale;
+                CIImage *filled = [img imageByApplyingTransform:CGAffineTransformMake(scale, 0, 0, scale, tx, ty)];
+                if (filled) {
+                    static CIContext *ctx; static dispatch_once_t once;
+                    dispatch_once(&once, ^{ ctx = [CIContext contextWithOptions:@{kCIContextWorkingColorSpace: NSNull.null, kCIContextOutputColorSpace: NSNull.null, kCIContextCacheIntermediates: @NO}]; });
+                    [ctx render:filled toCVPixelBuffer:(CVPixelBufferRef)destination bounds:CGRectMake(0, 0, dw, dh) colorSpace:nil];
                 }
             }
         }
     }
-    return origRender(destination, image, width, height);
+    return result;
 }
 
 static int bytesMatch(uintptr_t address, const uint8_t *expected, size_t length) {
