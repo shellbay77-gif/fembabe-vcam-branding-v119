@@ -65,6 +65,44 @@ static __thread int swapNextRender;
 
 static uintptr_t returnAddress(void *p) { return (uintptr_t)ptrauth_strip(p, ptrauth_key_return_address); }
 
+// ---- 4.0.91 DIAGNOSTIC: per-second call statistics, written to camgraph/fembabe_camfix_<process>.txt ----
+// Counts how often each camera path runs through our hooks and how long our full-size redraw takes, so a lag in
+// Photo mode can be traced without attaching a debugger to the camera daemon. Cheap: a few atomic adds per call and
+// one small file append per second.
+#include <time.h>
+#include <stdlib.h>
+static uint64_t stTransformAll, stTransformComposer, stRenderStill, stRenderLive, stRenderOther, stRedraw, stRedrawNs, stOrigStillNs;
+static uint32_t stLastW, stLastH;
+static uint64_t stLastFlush;
+static int stFlushing;
+static uint64_t nowNs(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static void statsMaybeFlush(void) {
+    uint64_t now = nowNs();
+    uint64_t last = __atomic_load_n(&stLastFlush, __ATOMIC_RELAXED);
+    if (last && now - last < 1000000000ull) return;
+    if (__atomic_exchange_n(&stFlushing, 1, __ATOMIC_ACQUIRE)) return;
+    if (!last) { __atomic_store_n(&stLastFlush, now, __ATOMIC_RELAXED); __atomic_store_n(&stFlushing, 0, __ATOMIC_RELEASE); return; }
+    double secs = (double)(now - last) / 1e9;
+    uint64_t ta = __atomic_exchange_n(&stTransformAll, 0, __ATOMIC_RELAXED), tc = __atomic_exchange_n(&stTransformComposer, 0, __ATOMIC_RELAXED);
+    uint64_t rs = __atomic_exchange_n(&stRenderStill, 0, __ATOMIC_RELAXED), rl = __atomic_exchange_n(&stRenderLive, 0, __ATOMIC_RELAXED);
+    uint64_t ro = __atomic_exchange_n(&stRenderOther, 0, __ATOMIC_RELAXED), rd = __atomic_exchange_n(&stRedraw, 0, __ATOMIC_RELAXED);
+    uint64_t rdns = __atomic_exchange_n(&stRedrawNs, 0, __ATOMIC_RELAXED), osns = __atomic_exchange_n(&stOrigStillNs, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&stLastFlush, now, __ATOMIC_RELAXED);
+    char path[256];
+    snprintf(path, sizeof path, "/var/mobile/Library/Caches/com.apple.cameracaptured/camgraph/fembabe_camfix_%s.txt", getprogname());
+    FILE *f = fopen(path, "a");
+    if (f) {
+        if (ftell(f) > 400000) { fclose(f); f = fopen(path, "w"); }
+        if (f) {
+            fprintf(f, "t=%.1f per_s: transform=%.1f composer=%.1f render_still=%.1f render_live=%.1f render_other=%.1f redraw=%.1f redraw_ms_avg=%.2f orig_still_ms_avg=%.2f last_dest=%ux%u\n",
+                    (double)now / 1e9, ta / secs, tc / secs, rs / secs, rl / secs, ro / secs, rd / secs,
+                    rd ? (double)rdns / rd / 1e6 : 0.0, rs ? (double)osns / rs / 1e6 : 0.0, stLastW, stLastH);
+            fclose(f);
+        }
+    }
+    __atomic_store_n(&stFlushing, 0, __ATOMIC_RELEASE);
+}
+
 // Rotation the live preview was last drawn with, from vcam_ccframe.bin. Layout: outer magic 'CCJM' (0x43434a4d)
 // at 0, inner 'CCJ2' record at +0x10, rotation (degrees) at +0x38. Returns 0/90/180/270, or -1 if unavailable.
 static int framePreviewRotation(void) {
@@ -84,7 +122,9 @@ static int framePreviewRotation(void) {
 
 static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width, uint64_t height, void *x5,
                            void *settings, double sourceWidth, double sourceHeight) {
+    __atomic_add_fetch(&stTransformAll, 1, __ATOMIC_RELAXED);
     if (returnAddress(__builtin_return_address(0)) == vcBase + RET_TRANSFORM) {
+        __atomic_add_fetch(&stTransformComposer, 1, __ATOMIC_RELAXED);
         swapNextRender = 0;
         if (settings) {
             // Correct the stale served-photo rotation with the preview's current rotation.
@@ -98,7 +138,9 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
             }
         }
     }
-    return origTransform(image, x1, x2, width, height, x5, settings, sourceWidth, sourceHeight);
+    void *r = origTransform(image, x1, x2, width, height, x5, settings, sourceWidth, sourceHeight);
+    statsMaybeFlush();
+    return r;
 }
 
 static uint64_t renderHook(void *destination, void *image, uint64_t width, uint64_t height) {
@@ -108,8 +150,14 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
         uint64_t t = width; width = height; height = t;
         swapNextRender = 0;
     }
+    if (caller == vcBase + RET_RENDER) __atomic_add_fetch(&stRenderStill, 1, __ATOMIC_RELAXED);
+    else if (caller == vcBase + OFF_FALLBACK_CALL + 4) __atomic_add_fetch(&stRenderLive, 1, __ATOMIC_RELAXED);
+    else __atomic_add_fetch(&stRenderOther, 1, __ATOMIC_RELAXED);
+    if (destination) { stLastW = (uint32_t)CVPixelBufferGetWidth((CVPixelBufferRef)destination); stLastH = (uint32_t)CVPixelBufferGetHeight((CVPixelBufferRef)destination); }
+    uint64_t t0 = nowNs();
     // Let the camera draw as usual and keep its return value and side effects.
     uint64_t result = origRender(destination, image, width, height);
+    if (caller == vcBase + RET_RENDER) __atomic_add_fetch(&stOrigStillNs, nowNs() - t0, __ATOMIC_RELAXED);
     // Then, for the full-size photo buffer only (the preview is smaller and already fills), redraw the picture
     // ourselves scaled to FILL the buffer (crop the overflow, centred) so there are no black side bars. The
     // camera's own draw fits-with-bars and its scaling is driven by an internal rect we don't control; drawing
@@ -130,11 +178,15 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
                 if (filled) {
                     static CIContext *ctx; static dispatch_once_t once;
                     dispatch_once(&once, ^{ ctx = [CIContext contextWithOptions:@{kCIContextWorkingColorSpace: NSNull.null, kCIContextOutputColorSpace: NSNull.null, kCIContextCacheIntermediates: @NO}]; });
+                    uint64_t r0 = nowNs();
                     [ctx render:filled toCVPixelBuffer:(CVPixelBufferRef)destination bounds:CGRectMake(0, 0, dw, dh) colorSpace:nil];
+                    __atomic_add_fetch(&stRedraw, 1, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&stRedrawNs, nowNs() - r0, __ATOMIC_RELAXED);
                 }
             }
         }
     }
+    statsMaybeFlush();
     return result;
 }
 
