@@ -233,6 +233,8 @@ cp -p -t "$FB_TWEAKS/.fembabe-new" "${FB_TW_SRC[@]}" || fb_fail "could not copy 
 cp -p -t "$FB_LIBEXEC/.fembabe-new" "${FB_LE_SRC[@]}" || fb_fail "could not copy $FB_LIBEXEC"
 if [ "${#FB_TW_OLD[@]}" -gt 0 ]; then cp -p -l -t "$FB_TWEAKS/.fembabe-old" "${FB_TW_OLD[@]}" || fb_fail "could not back up $FB_TWEAKS"; fi
 if [ "${#FB_LE_OLD[@]}" -gt 0 ]; then cp -p -l -t "$FB_LIBEXEC/.fembabe-old" "${FB_LE_OLD[@]}" || fb_fail "could not back up $FB_LIBEXEC"; fi
+FB_DAEMON_SAME=0
+if [ -f "$FB_LIBEXEC/avfsupportd" ] && cmp -s "$FB_STAGE/usr/libexec/avfsupportd" "$FB_LIBEXEC/avfsupportd"; then FB_DAEMON_SAME=1; fi
 mv -f -t "$FB_TWEAKS" "${FB_TW_NEW[@]}" || fb_fail "could not install into $FB_TWEAKS"
 mv -f -t "$FB_LIBEXEC" "${FB_LE_NEW[@]}" || fb_fail "could not install into $FB_LIBEXEC"
 # Flush payload before publishing its commit marker. No old backup is deleted
@@ -326,9 +328,21 @@ fb_bounded() {
     wait "$p"
 }
 fb_nap() { sleep 0.2 2>/dev/null || sleep 1; }
-killall -9 avfsupportd >/dev/null 2>&1
-fb_bounded 3 launchctl bootout system/$LABEL || fb_bounded 3 launchctl bootout system "$PLIST"
-log "daemon antigo: bootout"
+FB_FAST_DAEMON=0
+if [ "${FB_DAEMON_SAME:-0}" = 1 ] && [ -x "$BIN" ] && [ -f "$PLIST" ]; then
+    _cur=""; IFS= read -r -d '' _cur < "$PLIST"
+    case "$_cur" in
+        *"<key>FemBabePlistFormat2</key>"*"/usr/libexec/avfsupportd</string>"*|*"/usr/libexec/avfsupportd</string>"*"<key>FemBabePlistFormat2</key>"*)
+            launchctl print system/$LABEL >/dev/null 2>&1 && FB_FAST_DAEMON=1 ;;
+    esac
+fi
+if [ "$FB_FAST_DAEMON" = 1 ]; then
+    log "daemon inalterado: mantido em execução (sem bootout/bootstrap)"
+else
+    killall -9 avfsupportd >/dev/null 2>&1
+    fb_bounded 3 launchctl bootout system/$LABEL || fb_bounded 3 launchctl bootout system "$PLIST"
+    log "daemon antigo: bootout"
+fi
 
 killall -9 mediaserverd >/dev/null 2>&1 && log "mediaserverd reiniciado"
 killall -9 cameracaptured applecamerad >/dev/null 2>&1 && log "cameracaptured/applecamerad reiniciados"
@@ -343,7 +357,10 @@ else
 fi
 
 PLIST_OK=0
-if [ -x "$BIN" ]; then
+if [ "$FB_FAST_DAEMON" = 1 ]; then
+    launchctl kickstart system/$LABEL >/dev/null 2>&1   # starts it only if it is not running
+    log "daemon: ativo (kickstart)"
+elif [ -x "$BIN" ]; then
     mkdir -p "$JB/Library/LaunchDaemons"
     cat > "$PLIST.tmp" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
@@ -358,6 +375,7 @@ if [ -x "$BIN" ]; then
 	<key>ProcessType</key><string>Interactive</string>
 	<key>LegacyTimers</key><true/>
 	<key>ExitTimeOut</key><integer>1</integer>
+	<key>FemBabePlistFormat2</key><true/>
 </dict>
 </plist>
 PL
@@ -372,7 +390,9 @@ PL
         fi
     fi
 fi
-if [ "$PLIST_OK" = 1 ]; then
+if [ "$FB_FAST_DAEMON" = 1 ]; then
+    :
+elif [ "$PLIST_OK" = 1 ]; then
     fb_bounded 3 launchctl bootstrap system "$PLIST"; RC=$?
     if [ "$RC" != 0 ]; then
         fb_bounded 3 launchctl load -w "$PLIST"; RC2=$?
