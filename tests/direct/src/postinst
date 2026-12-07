@@ -206,6 +206,10 @@ fi
 
 killall -9 mediaserverd >/dev/null 2>&1 && log "mediaserverd reiniciado"
 killall -9 cameracaptured applecamerad >/dev/null 2>&1 && log "cameracaptured/applecamerad reiniciados"
+# A Camera app left open across the daemon restart reconnects to the new camera pipeline in a degraded state
+# (injected gallery video drops to ~10 fps in Photo mode until a mode switch rebuilds it). Close it so the next
+# launch builds the pipeline from scratch.
+killall -9 Camera >/dev/null 2>&1 && log "Camera fechada (reabre com o pipeline novo)"
 killall -TERM assetsd >/dev/null 2>&1 && log "assetsd reiniciado (TERM)"
 _alive() { killall -s -0 "$1" >/dev/null 2>&1; }
 if ! killall -s -0 launchd >/dev/null 2>&1; then

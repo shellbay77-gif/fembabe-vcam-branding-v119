@@ -82,6 +82,7 @@ case "$1" in
     remove|purge)
         rm -f "$PLIST"
         killall -9 mediaserverd cameracaptured applecamerad >/dev/null 2>&1   # KeepAlive: relançam sem o tweak
+        killall -9 Camera >/dev/null 2>&1
         PROCS="$(ps -axo comm= 2>/dev/null)"
         if [ -n "$PROCS" ] && ! printf '%s\n' "$PROCS" | grep -q 'InCallService$'; then
             killall -9 avconferenced >/dev/null 2>&1
