@@ -1,0 +1,124 @@
+#!/bin/bash
+
+# Ask the package manager to offer a respring after dpkg has completed.
+# Sileo and Cydia publish the writable completion descriptor as "FD VERSION".
+request_respring() {
+    local channel fd
+    channel="${SILEO:-${CYDIA:-}}"
+    fd="${channel%% *}"
+    case "$fd" in
+        ''|*[!0-9]*) echo '[FemBabe] Installation complete. Respring to apply changes.'; return 0 ;;
+    esac
+    if [ "$fd" -ge 3 ] && [ "$fd" -le 255 ]; then
+        if ! { printf 'finish:restart\n' >&"$fd"; } 2>/dev/null; then
+            echo '[FemBabe] Installation complete. Respring to apply changes.'
+        fi
+    fi
+    return 0
+}
+
+
+case "$1" in upgrade|failed-upgrade|abort-upgrade) exit 0;; esac
+
+
+# ---- FemBabe universal: detect the jailbreak this was installed on ----
+fb_detect() {
+    if [ -n "${JBROOT:-}" ] || command -v jbroot >/dev/null 2>&1; then
+        FB_VARIANT=roothide
+        FB_ROOT="${JBROOT:-}"; [ -z "$FB_ROOT" ] && FB_ROOT="$(jbroot 2>/dev/null)"
+    else
+        case "$(dpkg --print-architecture 2>/dev/null)" in
+            iphoneos-arm64*) FB_VARIANT=rootless ;;
+            iphoneos-arm)    FB_VARIANT=rootfull ;;
+            *) if [ -d /var/jb ]; then FB_VARIANT=rootless; else FB_VARIANT=rootfull; fi ;;
+        esac
+        [ "$FB_VARIANT" = rootless ] && FB_ROOT=/var/jb || FB_ROOT=""
+    fi
+    FB_STAGE=""
+    for c in "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload"; do [ -d "$c" ] && { FB_STAGE="$c"; break; }; done
+    FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
+    FB_LIBEXEC="$FB_ROOT/usr/libexec"
+}
+fb_fail() { echo "[Fembabe] ERROR: $*"; exit 1; }
+FB_FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist"
+# Install record (outside dpkg's file list, inside the staging folder): one key=value per line.
+#   variant=, root=, file=<absolute path we copied>, link=<absolute path of a .jbroot link WE created>
+fb_record_path() { for c in "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload" "${JBROOT:-/nonexistent}/var/lib/fembabe-payload"; do [ -f "$c/.installed" ] && { echo "$c/.installed"; return 0; }; done; return 1; }
+
+fb_detect
+REC="$(fb_record_path)"
+if [ -n "$REC" ]; then
+    rv="$(sed -n 's/^variant=//p' "$REC" | head -n1)"; rr="$(sed -n 's/^root=//p' "$REC" | head -n1)"
+    [ -n "$rv" ] && FB_VARIANT="$rv"
+    [ "$rr" = / ] && rr=""
+    FB_ROOT="$rr"; FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"; FB_LIBEXEC="$FB_ROOT/usr/libexec"
+fi
+case "$1" in
+    remove|purge)
+        if [ -n "$REC" ]; then
+            sed -n 's/^file=//p' "$REC" | while IFS= read -r p; do [ -n "$p" ] && rm -f "$p"; done
+            want="${FB_ROOT:-/}"
+            sed -n 's/^link=//p' "$REC" | while IFS= read -r l; do
+                [ -L "$l" ] && [ "$(readlink "$l")" = "$want" ] && rm -f "$l"
+            done
+            rm -f "$REC"
+            st="${REC%/.installed}"
+            for d in Library/MobileSubstrate/DynamicLibraries Library/MobileSubstrate Library usr/libexec usr ""; do rmdir "$st/$d" 2>/dev/null; done
+        else
+            # No record (should not happen): remove only our own file names from the detected folders; leave links.
+            for f in $FB_FILES; do
+                case "$f" in usr/libexec/*) rm -f "$FB_LIBEXEC/${f##*/}" ;; *) rm -f "$FB_TWEAKS/${f##*/}" ;; esac
+            done
+        fi
+        ;;
+esac
+
+VARIANT="$FB_VARIANT"          # trocado no before-package do Makefile
+log() { echo "[Fembabe] $*"; }
+log "postrm ($1) variante=$VARIANT"
+
+case "$VARIANT" in
+    rootfull) JB="" ;;
+    rootless) JB="/var/jb" ;;
+    *)  JB="${JBROOT:-}"
+        [ -z "$JB" ] && command -v jbroot >/dev/null 2>&1 && JB="$(jbroot 2>/dev/null)"
+        if [ "$VARIANT" != roothide ] && [ -z "$JB" ] && [ -d /var/jb ]; then JB="/var/jb"; fi
+        ;;
+esac
+PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"
+LABEL=com.apple.avfsupportd
+
+if launchctl bootout system/$LABEL >/dev/null 2>&1 || launchctl bootout system "$PLIST" >/dev/null 2>&1; then
+    log "daemon: bootout ok"
+else
+    log "daemon: bootout sem efeito (já parado ou não carregado)"
+fi
+
+case "$1" in
+    remove|purge)
+        rm -f "$PLIST"
+        killall -9 mediaserverd cameracaptured applecamerad >/dev/null 2>&1   # KeepAlive: relançam sem o tweak
+                PROCS="$(ps -axo comm= 2>/dev/null)"
+        if [ -n "$PROCS" ] && ! printf '%s\n' "$PROCS" | grep -q 'InCallService$'; then
+            killall -9 avconferenced >/dev/null 2>&1
+        fi
+        RB=""
+        [ "$VARIANT" = roothide ] && [ -d /rootfs/private/var ] && RB=/rootfs/private
+        DATA="/var/tmp/com.apple.avfcache /var/mobile/Library/Preferences/com.apple.avsd.plist"
+        [ -n "$RB" ] && DATA="$DATA $RB/var/tmp/com.apple.avfcache $RB/var/mobile/Library/Preferences/com.apple.avsd.plist"
+        rm -rf $DATA
+        killall -9 cfprefsd >/dev/null 2>&1
+        nohup sh -c "sleep 4
+            [ -x '$JB/usr/libexec/avfsupportd' ] && exit 0
+            dpkg-query -W -f='\${Status}\n' com.apple.avservicesd.roothide com.apple.avservicesd.rootless com.apple.avservicesd.rootfull 2>/dev/null | grep -q '^install ' && exit 0
+            rm -rf $DATA
+            killall -9 cfprefsd >/dev/null 2>&1" >/dev/null 2>&1 &
+        log "remoção: processos persistentes reiniciados, dados IPC apagados (2ª limpeza agendada pós-respring)"
+        if [ "$1" = remove ]; then
+            log "respring"
+            sleep 1
+            request_respring
+        fi
+        ;;
+esac
+exit 0

@@ -1,0 +1,11 @@
+name: Universal installer test
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: bash -n tests/universal/postinst && bash -n tests/universal/postrm
+      - name: Install / upgrade / remove scenarios
+        run: bash tests/universal/run.sh

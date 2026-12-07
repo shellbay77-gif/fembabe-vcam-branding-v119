@@ -1,0 +1,241 @@
+#!/bin/bash
+
+# Ask the package manager to offer a respring after dpkg has completed.
+# Sileo and Cydia publish the writable completion descriptor as "FD VERSION".
+request_respring() {
+    local channel fd
+    channel="${SILEO:-${CYDIA:-}}"
+    fd="${channel%% *}"
+    case "$fd" in
+        ''|*[!0-9]*) echo '[FemBabe] Installation complete. Respring to apply changes.'; return 0 ;;
+    esac
+    if [ "$fd" -ge 3 ] && [ "$fd" -le 255 ]; then
+        if ! { printf 'finish:restart\n' >&"$fd"; } 2>/dev/null; then
+            echo '[FemBabe] Installation complete. Respring to apply changes.'
+        fi
+    fi
+    return 0
+}
+
+
+
+# ---- FemBabe universal: detect the jailbreak this was installed on ----
+fb_detect() {
+    if [ -n "${JBROOT:-}" ] || command -v jbroot >/dev/null 2>&1; then
+        FB_VARIANT=roothide
+        FB_ROOT="${JBROOT:-}"; [ -z "$FB_ROOT" ] && FB_ROOT="$(jbroot 2>/dev/null)"
+    else
+        case "$(dpkg --print-architecture 2>/dev/null)" in
+            iphoneos-arm64*) FB_VARIANT=rootless ;;
+            iphoneos-arm)    FB_VARIANT=rootfull ;;
+            *) if [ -d /var/jb ]; then FB_VARIANT=rootless; else FB_VARIANT=rootfull; fi ;;
+        esac
+        [ "$FB_VARIANT" = rootless ] && FB_ROOT=/var/jb || FB_ROOT=""
+    fi
+    FB_STAGE=""
+    for c in "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload"; do [ -d "$c" ] && { FB_STAGE="$c"; break; }; done
+    FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
+    FB_LIBEXEC="$FB_ROOT/usr/libexec"
+}
+fb_fail() { echo "[Fembabe] ERROR: $*"; exit 1; }
+FB_FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist"
+# Install record (outside dpkg's file list, inside the staging folder): one key=value per line.
+#   variant=, root=, file=<absolute path we copied>, link=<absolute path of a .jbroot link WE created>
+fb_record_path() { for c in "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload" "${JBROOT:-/nonexistent}/var/lib/fembabe-payload"; do [ -f "$c/.installed" ] && { echo "$c/.installed"; return 0; }; done; return 1; }
+
+fb_detect
+echo "[Fembabe] jailbreak: $FB_VARIANT root='${FB_ROOT:-/}' payload='$FB_STAGE'"
+[ -n "$FB_STAGE" ] || fb_fail "payload folder not found"
+if [ "$FB_VARIANT" = roothide ]; then
+    [ -n "$FB_ROOT" ] && [ -d "$FB_ROOT" ] || fb_fail "RootHide detected but its jailbreak root could not be resolved"
+fi
+OLD_REC="$(fb_record_path)"; OLD_LINKS=""
+[ -n "$OLD_REC" ] && OLD_LINKS="$(sed -n 's/^link=//p' "$OLD_REC")"
+mkdir -p "$FB_TWEAKS" "$FB_LIBEXEC" || fb_fail "cannot create $FB_TWEAKS / $FB_LIBEXEC"
+FB_LINKS=""; FB_NEWLINKS=""
+if [ "$FB_VARIANT" != roothide ]; then
+    # The engine finds CydiaSubstrate only through @loader_path/.jbroot/{Library/Frameworks,usr/lib}.
+    want="${FB_ROOT:-/}"
+    for d in "$FB_TWEAKS" "$FB_LIBEXEC"; do
+        l="$d/.jbroot"
+        if [ -L "$l" ]; then
+            [ "$(readlink "$l")" = "$want" ] || fb_fail "$l already exists and points to '$(readlink "$l")', not '$want'; not touching another package's link"
+            printf '%s\n' "$OLD_LINKS" | grep -qxF "$l" && FB_LINKS="$FB_LINKS
+$l"                                                   # ours from a previous version: keep ownership
+        elif [ -e "$l" ]; then
+            fb_fail "$l exists and is not a link; not touching it"
+        else
+            ln -s "$want" "$l" && [ "$(readlink "$l")" = "$want" ] || fb_fail "could not create $l"
+            FB_LINKS="$FB_LINKS
+$l"; FB_NEWLINKS="$FB_NEWLINKS $l"
+        fi
+    done
+    sub=""
+    for p in Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate usr/lib/CydiaSubstrate.framework/CydiaSubstrate; do
+        [ -e "$FB_TWEAKS/.jbroot/$p" ] && { sub="$FB_TWEAKS/.jbroot/$p"; break; }
+    done
+    if [ -z "$sub" ]; then
+        for l in $FB_NEWLINKS; do rm -f "$l"; done
+        fb_fail "CydiaSubstrate.framework not found under '${FB_ROOT:-/}' (Library/Frameworks or usr/lib). Install ElleKit (or Substitute) and retry."
+    fi
+    echo "[Fembabe] substrate: $sub"
+fi
+FB_INSTALLED=""
+for f in $FB_FILES; do
+    case "$f" in usr/libexec/*) dest="$FB_LIBEXEC" ;; *) dest="$FB_TWEAKS" ;; esac
+    n="${f##*/}"
+    cp -p "$FB_STAGE/$f" "$dest/.$n.fbnew" && mv -f "$dest/.$n.fbnew" "$dest/$n" || fb_fail "could not install $dest/$n"
+    FB_INSTALLED="$FB_INSTALLED
+file=$dest/$n"
+done
+{ echo "variant=$FB_VARIANT"; echo "root=${FB_ROOT:-/}"
+  printf '%s\n' "$FB_INSTALLED" | sed '/^$/d'
+  printf '%s\n' "$FB_LINKS" | sed '/^$/d; s/^/link=/'
+} > "$FB_STAGE/.installed.tmp" && mv -f "$FB_STAGE/.installed.tmp" "$FB_STAGE/.installed" || fb_fail "could not write install record"
+
+VARIANT="$FB_VARIANT"          # trocado no before-package do Makefile (roothide|rootless|rootfull)
+TMPBASE=/var/tmp
+[ "$VARIANT" = roothide ] && [ -d /rootfs/private/var/tmp ] && TMPBASE=/rootfs/private/var/tmp
+DIR="$TMPBASE/com.apple.avfcache"
+LOGF="$DIR/install.log"
+
+[ -L "$DIR" ] && rm -f "$DIR"
+mkdir -p "$DIR"
+chmod 0777 "$DIR"
+
+LOGOK=0
+rm -f "$LOGF" 2>/dev/null
+OLDUMASK=$(umask)
+if { set -C; umask 022; exec 3>"$LOGF"; } 2>/dev/null; then LOGOK=1; fi
+set +C; umask "$OLDUMASK"
+log() {
+    echo "[Fembabe] $*"
+    [ "$LOGOK" = 1 ] && echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >&3
+}
+log "postinst ($1) variante=$VARIANT pasta IPC=$DIR"
+
+IMARK="$DIR/iMark"
+if [ "$1" = configure ] && [ -n "$2" ]; then
+    log "galeria: atualização de $2 — marcador e mídia importada preservados"
+else
+    printf '%s' "$(date +%s)-$$-${RANDOM}${RANDOM}" > "$IMARK" 2>/dev/null && chmod 0644 "$IMARK" 2>/dev/null
+    rm -f "$DIR"/media_* 2>/dev/null
+    log "galeria: instalação nova — marcador gravado; mídia importada apagada (cliente seleciona)"
+fi
+
+for OLD in vcam_decoded.bin vcam_audio.bin vcam_gpuframe.bin playhead.txt vcam_streamrec.mp4 vcam_streamrec.meta; do
+    [ -e "$DIR/$OLD" ] && rm -f "$DIR/$OLD" 2>/dev/null && log "resíduo de versão antiga removido: $OLD"
+done
+
+case "$VARIANT" in
+    rootfull) JB="" ;;
+    rootless) JB="/var/jb" ;;
+    roothide)
+        JB="${JBROOT:-}"
+        [ -z "$JB" ] && command -v jbroot >/dev/null 2>&1 && JB="$(jbroot 2>/dev/null)"
+        ;;
+    *)  # pacote sem variante gravada (build antigo/manual): heurística antiga
+        log "AVISO: variante não gravada no pacote — usando detecção por diretório"
+        JB="${JBROOT:-}"
+        [ -z "$JB" ] && command -v jbroot >/dev/null 2>&1 && JB="$(jbroot 2>/dev/null)"
+        [ -z "$JB" ] && [ -d /var/jb ] && JB="/var/jb"
+        ;;
+esac
+if [ ! -x "$JB/usr/libexec/avfsupportd" ]; then
+    FOUND=""
+    CANDS="${JBROOT:-}"
+    command -v jbroot >/dev/null 2>&1 && CANDS="$CANDS $(jbroot 2>/dev/null)"
+    for cand in "" /var/jb $CANDS; do
+        if [ -x "$cand/usr/libexec/avfsupportd" ]; then FOUND="yes"; JB="$cand"; break; fi
+    done
+    if [ -n "$FOUND" ]; then log "AVISO: daemon fora da raiz esperada — usando raiz '${JB:-/}'"
+    else log "ERRO: daemon não encontrado (raiz esperada '${JB:-/}', variante $VARIANT)"; fi
+fi
+BIN="$JB/usr/libexec/avfsupportd"
+PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"
+LABEL=com.apple.avfsupportd
+log "raiz='${JB:-/}' daemon=$([ -x "$BIN" ] && echo encontrado || echo AUSENTE)"
+
+launchctl bootout system/$LABEL >/dev/null 2>&1 || launchctl bootout system "$PLIST" >/dev/null 2>&1
+log "daemon antigo: bootout"
+
+killall -9 mediaserverd >/dev/null 2>&1 && log "mediaserverd reiniciado"
+killall -9 cameracaptured applecamerad >/dev/null 2>&1 && log "cameracaptured/applecamerad reiniciados"
+killall -TERM assetsd >/dev/null 2>&1 && log "assetsd reiniciado (TERM)"
+_alive() { killall -s -0 "$1" >/dev/null 2>&1; }
+if ! killall -s -0 launchd >/dev/null 2>&1; then
+    log "AVISO: sonda de processo indisponível (killall -s) → avconferenced não reiniciado (sem como conferir chamada ativa)"
+elif _alive InCallService; then
+    _alive avconferenced && log "AVISO: chamada possivelmente ativa (InCallService vivo) → avconferenced mantido com o dylib antigo até reiniciar"
+else
+    killall -9 avconferenced >/dev/null 2>&1 && log "avconferenced reiniciado"
+fi
+
+PLIST_OK=0
+if [ -x "$BIN" ]; then
+    mkdir -p "$JB/Library/LaunchDaemons"
+    cat > "$PLIST.tmp" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.apple.avfsupportd</string>
+	<key>Program</key><string>$BIN</string>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>10</integer>
+	<key>ProcessType</key><string>Interactive</string>
+	<key>LegacyTimers</key><true/>
+</dict>
+</plist>
+PL
+    if [ -s "$PLIST.tmp" ] && mv -f "$PLIST.tmp" "$PLIST"; then PLIST_OK=1
+    else
+        rm -f "$PLIST.tmp"
+        if [ -f "$PLIST" ] && grep -qF "<string>$BIN</string>" "$PLIST" 2>/dev/null; then
+            PLIST_OK=1
+            log "AVISO: não consegui gravar o plist novo em '$PLIST' — plist antigo com o mesmo Program → bootstrap dele"
+        else
+            log "ERRO: não consegui gravar o plist do daemon em '$PLIST' — bootstrap pulado (sem plist antigo com Program=$BIN)"
+        fi
+    fi
+fi
+if [ "$PLIST_OK" = 1 ]; then
+    launchctl bootstrap system "$PLIST" >/dev/null 2>&1; RC=$?
+    if [ "$RC" != 0 ]; then
+        launchctl load -w "$PLIST" >/dev/null 2>&1; RC2=$?
+        log "bootstrap rc=$RC → load -w rc=$RC2"
+    else
+        log "bootstrap ok"
+    fi
+    launchctl enable system/$LABEL >/dev/null 2>&1
+    if [ "$RC" != 0 ]; then
+        launchctl kickstart -k system/$LABEL >/dev/null 2>&1
+    else
+        launchctl kickstart system/$LABEL >/dev/null 2>&1
+    fi
+    _lc_field() { # $1 = nome do campo (pid|state)
+        launchctl print system/$LABEL 2>/dev/null | while IFS= read -r _l; do
+            _t="${_l#"${_l%%[![:space:]]*}"}"   # tira espaço/tab à esquerda
+            case "$_t" in "$1 = "*) printf '%s\n' "${_t#"$1" = }"; break ;; esac
+        done
+    }
+    PID=""
+    for _ in 1 2 3 4 5; do
+        PID="$(_lc_field pid)"
+        [ -n "$PID" ] && break
+        sleep 1
+    done
+    if [ -n "$PID" ]; then log "daemon: rodando pid=$PID"
+    else
+        STATE="$(_lc_field state)"
+        log "ERRO: daemon NÃO SUBIU (state=${STATE:-desconhecido})"
+    fi
+elif [ ! -x "$BIN" ]; then
+    rm -f "$PLIST"
+    log "ERRO: daemon não instalado — bootstrap pulado (plist removido)"
+fi
+
+log "Respring requested from package manager"
+request_respring
+exit 0
