@@ -25,6 +25,8 @@ setup() {  # $1 variant -> sets T R STAGEBASE, creates staged payload (+ substra
     block postinst "$T" "$V" > "$T/pi.sh"; block postrm "$T" "$V" > "$T/pr.sh"
 }
 run() {  # $1 = pi|pr, $2 = dpkg arg ; returns script exit code
+    # dpkg removes the package's own (staged) files before it runs postrm on remove/purge
+    if [ "$1" = pr ]; then find "$SB/var/lib/fembabe-payload" -type f ! -name .installed -delete 2>/dev/null; fi
     local arch; case $V in rootless) arch=iphoneos-arm64;; rootfull) arch=iphoneos-arm;; *) arch=iphoneos-arm64e;; esac
     local jb=""; [ $V = roothide ] && jb="export JBROOT='${JBR:-$R}';"
     local script="$T/$1.sh"
