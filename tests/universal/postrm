@@ -39,11 +39,19 @@ fb_detect() {
     FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
     FB_LIBEXEC="$FB_ROOT/usr/libexec"
 }
-FB_NEWLINKS=""; FB_NEWFILES=""
-# Undo everything this run created (links and files that did not exist before), then stop.
+FB_NEWLINKS=""; FB_NEWFILES=""; FB_TARGETS=""
+# Undo this run completely: put every replaced file back from its .fbold backup, delete files this run
+# created, delete staged .fbnew copies, our new links and a half-written record.
 fb_rollback() {
+    printf '%s\n' "$FB_TARGETS" | while IFS= read -r p; do
+        [ -z "$p" ] && continue
+        d="${p%/*}"; n="${p##*/}"
+        rm -f "$d/.$n.fbnew"
+        if [ -e "$d/.$n.fbold" ]; then mv -f "$d/.$n.fbold" "$p"
+        elif printf '%s\n' "$FB_NEWFILES" | grep -qxF "$p"; then rm -f "$p"; fi
+    done
     for l in $FB_NEWLINKS; do [ -L "$l" ] && rm -f "$l"; done
-    printf '%s\n' "$FB_NEWFILES" | while IFS= read -r p; do [ -n "$p" ] && rm -f "$p" "${p%/*}/.${p##*/}.fbnew"; done
+    [ -n "${FB_STAGE:-}" ] && rm -f "$FB_STAGE/.installed.tmp"
 }
 fb_fail() { echo "[Fembabe] ERROR: $*"; fb_rollback 2>/dev/null; exit 1; }
 FB_FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist"

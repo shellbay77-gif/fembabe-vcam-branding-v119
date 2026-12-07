@@ -30,8 +30,17 @@ run() {  # $1 = pi|pr, $2 = dpkg arg ; returns script exit code
     local arch; case $V in rootless) arch=iphoneos-arm64;; rootfull) arch=iphoneos-arm;; *) arch=iphoneos-arm64e;; esac
     local jb=""; [ $V = roothide ] && jb="export JBROOT='${JBR:-$R}';"
     local script="$T/$1.sh"
-    ( unset JBROOT; eval "$jb"; dpkg(){ echo $arch; }; set -- "$2"; . "$script" ) > "$T/log" 2>&1
+    # FAILMV=<name>: make the swap of <name> into place fail (simulates a failure late in the upgrade)
+    ( unset JBROOT; eval "$jb"; dpkg(){ echo $arch; }
+      if [ -n "${FAILMV:-}" ]; then
+          mv() { local a=("$@"); local s="${a[-2]}" t="${a[-1]}"
+                 case "$s" in *.fbnew) case "$t" in */"$FAILMV") return 1;; esac;; esac; command mv "$@"; }
+      fi
+      set -- "$2"; . "$script" ) > "$T/log" 2>&1
 }
+snap() { (cd "$R" && find Library/MobileSubstrate/DynamicLibraries usr/libexec -type f | sort | xargs md5sum); cat "$SB/var/lib/fembabe-payload/.installed"; }
+leftovers() { ls -A "$(D)" "$(X)" | grep -E '\.(fbnew|fbold)$'; }
+newpayload() { for f in $FILES_DL; do echo "v2-$f" > "$SB/var/lib/fembabe-payload/Library/MobileSubstrate/DynamicLibraries/$f"; done; echo v2-avfsupportd > "$SB/var/lib/fembabe-payload/usr/libexec/avfsupportd"; }
 D() { echo "$R/Library/MobileSubstrate/DynamicLibraries"; }
 X() { echo "$R/usr/libexec"; }
 allfiles() { for f in $FILES_DL; do [ -f "$(D)/$f" ] || return 1; done; [ -f "$(X)/avfsupportd" ]; }
@@ -118,6 +127,36 @@ rm "$SB/var/lib/fembabe-payload/Library/MobileSubstrate/DynamicLibraries/FemBabe
 run pi configure && bad "upgrade should fail" || ok "upgrade refused"
 allfiles && ok "previous files still in place" || bad "previous files removed"
 [ -L "$(D)/.jbroot" ] && grep -q '^link=' "$SB/var/lib/fembabe-payload/.installed" && ok "previous links + record intact" || bad "previous links/record damaged"
+rm -rf "$T"
+
+for V0 in rootless roothide; do
+  echo "== $V0 upgrade to DIFFERENT contents, swap fails on a later file -> every original byte + record restored"
+  setup $V0; run pi configure || bad "first install failed"
+  before="$(snap)"; newpayload
+  FAILMV=FemBabeSteadyFPS.dylib run pi configure && bad "upgrade should fail" || ok "upgrade refused"
+  [ "$(snap)" = "$before" ] && ok "all file hashes + install record identical to before" || { bad "state changed"; diff <(echo "$before") <(snap) | head; }
+  [ -z "$(leftovers)" ] && ok "no .fbnew/.fbold left" || bad "leftovers: $(leftovers)"
+
+  echo "== $V0 upgrade where writing the install record fails -> everything restored"
+  mkdir "$SB/var/lib/fembabe-payload/.installed.tmp"          # a directory there makes the record write fail
+  run pi configure && bad "upgrade should fail" || ok "upgrade refused"
+  rmdir "$SB/var/lib/fembabe-payload/.installed.tmp"
+  [ "$(snap)" = "$before" ] && ok "all file hashes + install record identical to before" || bad "state changed"
+  [ -z "$(leftovers)" ] && ok "no .fbnew/.fbold left" || bad "leftovers"
+
+  echo "== $V0 upgrade succeeds -> all new contents, no backups left"
+  run pi configure && ok "upgrade exit 0" || { bad "upgrade failed"; cat "$T/log"; }
+  grep -q '^v2-' "$(D)/AVServicesd.dylib" && grep -q '^v2-' "$(D)/FemBabeSteadyFPS.dylib" && grep -q '^v2-' "$(X)/avfsupportd" && ok "new contents in place" || bad "old contents"
+  [ -z "$(leftovers)" ] && ok "no .fbnew/.fbold left" || bad "leftovers"
+  rm -rf "$T"
+done
+
+echo "== fresh install, swap fails on a later file -> nothing left"
+setup rootless
+FAILMV=FemBabeSteadyFPS.dylib run pi configure && bad "install should fail" || ok "install refused"
+nofiles && ok "no files left" || bad "files left"
+[ -z "$(leftovers)" ] && ok "no .fbnew/.fbold left" || bad "leftovers"
+[ ! -L "$(D)/.jbroot" ] && ok "links removed" || bad "links left"
 rm -rf "$T"
 
 echo "== daemon plist uses the recorded root"

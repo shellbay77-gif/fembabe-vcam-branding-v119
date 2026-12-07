@@ -36,11 +36,19 @@ fb_detect() {
     FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
     FB_LIBEXEC="$FB_ROOT/usr/libexec"
 }
-FB_NEWLINKS=""; FB_NEWFILES=""
-# Undo everything this run created (links and files that did not exist before), then stop.
+FB_NEWLINKS=""; FB_NEWFILES=""; FB_TARGETS=""
+# Undo this run completely: put every replaced file back from its .fbold backup, delete files this run
+# created, delete staged .fbnew copies, our new links and a half-written record.
 fb_rollback() {
+    printf '%s\n' "$FB_TARGETS" | while IFS= read -r p; do
+        [ -z "$p" ] && continue
+        d="${p%/*}"; n="${p##*/}"
+        rm -f "$d/.$n.fbnew"
+        if [ -e "$d/.$n.fbold" ]; then mv -f "$d/.$n.fbold" "$p"
+        elif printf '%s\n' "$FB_NEWFILES" | grep -qxF "$p"; then rm -f "$p"; fi
+    done
     for l in $FB_NEWLINKS; do [ -L "$l" ] && rm -f "$l"; done
-    printf '%s\n' "$FB_NEWFILES" | while IFS= read -r p; do [ -n "$p" ] && rm -f "$p" "${p%/*}/.${p##*/}.fbnew"; done
+    [ -n "${FB_STAGE:-}" ] && rm -f "$FB_STAGE/.installed.tmp"
 }
 fb_fail() { echo "[Fembabe] ERROR: $*"; fb_rollback 2>/dev/null; exit 1; }
 FB_FILES="@FILES@"
@@ -86,20 +94,32 @@ $l"; FB_NEWLINKS="$FB_NEWLINKS $l"
     fi
     echo "[Fembabe] substrate: $sub"
 fi
-FB_INSTALLED=""
+fb_target() { case "$1" in usr/libexec/*) echo "$FB_LIBEXEC/${1##*/}" ;; *) echo "$FB_TWEAKS/${1##*/}" ;; esac; }
 for f in $FB_FILES; do
-    case "$f" in usr/libexec/*) dest="$FB_LIBEXEC" ;; *) dest="$FB_TWEAKS" ;; esac
-    n="${f##*/}"
-    [ -e "$dest/$n" ] || FB_NEWFILES="$FB_NEWFILES
-$dest/$n"
-    cp -p "$FB_STAGE/$f" "$dest/.$n.fbnew" && mv -f "$dest/.$n.fbnew" "$dest/$n" || { rm -f "$dest/.$n.fbnew"; fb_fail "could not install $dest/$n"; }
-    FB_INSTALLED="$FB_INSTALLED
-file=$dest/$n"
+    p="$(fb_target "$f")"
+    FB_TARGETS="$FB_TARGETS
+$p"
+    rm -f "${p%/*}/.${p##*/}.fbnew" "${p%/*}/.${p##*/}.fbold"     # leftovers of an interrupted run
+    [ -e "$p" ] || FB_NEWFILES="$FB_NEWFILES
+$p"
+done
+# Phase 1: copy every new file next to its target. Nothing installed is touched yet.
+for f in $FB_FILES; do
+    p="$(fb_target "$f")"
+    cp -p "$FB_STAGE/$f" "${p%/*}/.${p##*/}.fbnew" || fb_fail "could not copy $p"
+done
+# Phase 2: swap them in, keeping each old file as .fbold until the whole install has succeeded.
+for f in $FB_FILES; do
+    p="$(fb_target "$f")"; d="${p%/*}"; n="${p##*/}"
+    if [ -e "$p" ]; then mv -f "$p" "$d/.$n.fbold" || fb_fail "could not back up $p"; fi
+    mv -f "$d/.$n.fbnew" "$p" || fb_fail "could not install $p"
 done
 { echo "variant=$FB_VARIANT"; echo "root=${FB_ROOT:-/}"
-  printf '%s\n' "$FB_INSTALLED" | sed '/^$/d'
+  printf '%s\n' "$FB_TARGETS" | sed '/^$/d; s/^/file=/'
   printf '%s\n' "$FB_LINKS" | sed '/^$/d; s/^/link=/'
 } > "$FB_STAGE/.installed.tmp" && mv -f "$FB_STAGE/.installed.tmp" "$FB_STAGE/.installed" || fb_fail "could not write install record"
+# Committed: drop the backups.
+printf '%s\n' "$FB_TARGETS" | while IFS= read -r p; do [ -n "$p" ] && rm -f "${p%/*}/.${p##*/}.fbold"; done
 '''
 
 REMOVE = r'''
