@@ -1,0 +1,19 @@
+name: Recovery installer test
+on:
+  push:
+    paths:
+      - 'tests/recovery/**'
+      - '.github/workflows/recovery-test.yml'
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [old, new]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax
+        run: bash -n tests/recovery/${{ matrix.set }}/postinst && bash -n tests/recovery/${{ matrix.set }}/postrm
+      - name: Recovery tests (${{ matrix.set }})
+        run: cd tests/recovery/${{ matrix.set }} && python3 -m unittest -v test_recovery 2>&1 | tail -40
