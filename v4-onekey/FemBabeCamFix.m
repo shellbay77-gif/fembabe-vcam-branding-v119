@@ -93,9 +93,13 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
             if (mismatch > 0.02) {
                 double w = cw, h = ch;
                 if (source > target) w = ch * target; else h = cw / target;
-                CGRect crop = CGRectMake(ext.origin.x + (cw - w) / 2.0, ext.origin.y + (ch - h) / 2.0, w, h);
-                CIImage *cropped = [(__bridge CIImage *)image imageByCroppingToRect:crop];
-                if (cropped) return origRender(destination, (__bridge void *)cropped, dw, dh);
+                double ox = ext.origin.x + (cw - w) / 2.0, oy = ext.origin.y + (ch - h) / 2.0;
+                // Crop to the destination aspect, then move the crop back to origin (0,0). render is told the crop's
+                // real size (w,h) as the source dims, so it scales the crop up to exactly fill the destination.
+                CIImage *cropped = [[(__bridge CIImage *)image imageByCroppingToRect:CGRectMake(ox, oy, w, h)]
+                                    imageByApplyingTransform:CGAffineTransformMakeTranslation(-ox, -oy)];
+                uint64_t rw = (uint64_t)llround(w), rh = (uint64_t)llround(h);
+                if (cropped && rw > 1 && rh > 1) return origRender(destination, (__bridge void *)cropped, rw, rh);
             }
         }
     }
