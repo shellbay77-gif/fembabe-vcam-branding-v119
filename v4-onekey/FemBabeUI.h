@@ -32,9 +32,10 @@ __attribute__((unused)) static BOOL fillIsPink(UIColor *fill){
  if(![fill getRed:&r green:&g blue:&b alpha:&a])return NO;
  return r>0.80&&g<0.50&&b>0.45&&b<0.82;   // the vibrant pink of resetButton
 }
+static UIColor *mediumBlueOutline(void){return [UIColor colorWithDisplayP3Red:0.15 green:0.50 blue:1.0 alpha:1];}   // medium blue: the pink (Disable/Logout) button outlines
 static CGColorRef pillBorderColor(UIColor *fill){
- (void)fill;   // all bubble buttons (pink included) use the neon purple outline
- return bubblePurple().CGColor;
+ // Pink-filled buttons (Disable/Logout) get a medium-blue outline; every other bubble gets neon purple.
+ return fillIsPink(fill)?mediumBlueOutline().CGColor:bubblePurple().CGColor;
 }
 // Draw the bubble outline as a stroked ring on TOP of the fill so it never blends with the
 // fill colour underneath (a 1-2px layer border antialiases into the fill, which turned pink
@@ -407,7 +408,8 @@ static void themeView(UIView *v){
  if([v isKindOfClass:FemBabeAvatarView.class])return;
  v.tintColor=bubbleOutline();
  BOOL panel=v.layer.cornerRadius>=20&&v.bounds.size.width>=180&&v.bounds.size.height>=100&&![v isKindOfClass:UIControl.class];
- if(panel){v.backgroundColor=panelSurface();v.alpha=1;v.layer.opacity=1;v.opaque=YES;v.clipsToBounds=YES;themeLayers(v.layer,0);}
+ if(panel){v.backgroundColor=panelSurface();v.alpha=1;v.layer.opacity=1;v.opaque=YES;v.clipsToBounds=YES;themeLayers(v.layer,0);
+  v.layer.borderColor=bubbleOutline().CGColor;v.layer.borderWidth=2;}   // baby-blue outer border on every big rectangle panel
  if(panel&&[v isKindOfClass:UIVisualEffectView.class]){
    UIVisualEffectView *blur=(id)v;
    blur.effect=nil;
