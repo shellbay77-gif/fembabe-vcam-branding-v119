@@ -36,6 +36,24 @@ static CGColorRef pillBorderColor(UIColor *fill){
  (void)fill;   // all bubble buttons (pink included) use the neon purple outline
  return bubblePurple().CGColor;
 }
+// Draw the bubble outline as a stroked ring on TOP of the fill so it never blends with the
+// fill colour underneath (a 1-2px layer border antialiases into the fill, which turned pink
+// buttons magenta). The ring is a crisp, uniform purple on every button regardless of fill.
+static void applyOutlineRing(UIButton *b,CGColorRef color,CGFloat width){
+ if(b.bounds.size.width<2||b.bounds.size.height<2)return;
+ CAShapeLayer *ring=nil;
+ for(CALayer *l in b.layer.sublayers)if([l.name isEqualToString:@"FemBabeOutlineRing"]&&[l isKindOfClass:CAShapeLayer.class]){ring=(id)l;break;}
+ if(!ring){ring=[CAShapeLayer layer];ring.name=@"FemBabeOutlineRing";[b.layer addSublayer:ring];}
+ [CATransaction begin];[CATransaction setDisableActions:YES];
+ CGFloat r=b.layer.cornerRadius;if(r<=0)r=MIN(b.bounds.size.width,b.bounds.size.height)/2;
+ CGRect inset=CGRectInset(b.bounds,width/2.0,width/2.0);
+ ring.frame=b.bounds;
+ ring.path=[UIBezierPath bezierPathWithRoundedRect:inset cornerRadius:MAX(0,r-width/2.0)].CGPath;
+ ring.fillColor=UIColor.clearColor.CGColor;ring.strokeColor=color;ring.lineWidth=width;
+ [b.layer addSublayer:ring];   // keep it the topmost sublayer, above the fill gradient
+ [CATransaction commit];
+ b.layer.borderWidth=0;        // drop the native blended border
+}
 // Floating bubble fill while Gallery mode is active (light blue instead of purple).
 static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:178.0/255 blue:245.0/255 alpha:1];}
 // Native AVSPreferencePanel.menuMode: 1 = USB (isUSBMode), 2 = Gallery (switchToGallery).
@@ -261,7 +279,7 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
   [readable addAttribute:NSForegroundColorAttributeName value:(state.unsignedIntegerValue==UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor) range:NSMakeRange(0,readable.length)];
   [button setAttributedTitle:readable forState:state.unsignedIntegerValue];
  }}
- button.layer.borderColor=pillBorderColor(fill);button.layer.borderWidth=2;   // 2px so the solid purple dominates the antialiased edge and reads the same on pink/blue/green fills
+ applyOutlineRing(button,pillBorderColor(fill),2);   // crisp purple ring on top of the fill (never blends with pink/blue/green)
  // No title shadow (removed at user request); clears any shadow set by 4.0.38.
 
  button.titleLabel.layer.shadowColor=UIColor.blackColor.CGColor;button.titleLabel.layer.shadowOffset=CGSizeMake(0,1);
@@ -307,9 +325,7 @@ static BOOL isDisableButton(UIButton *button){
 }
 // The native panel drops the outline (and fades Connected) on selected buttons; keep both on every button.
 static void keepOutline(UIButton *button){
- CGColorRef outline=pillBorderColor(button.backgroundColor);
- if(button.layer.borderWidth!=2)button.layer.borderWidth=2;
- if(!CGColorEqualToColor(button.layer.borderColor,outline))button.layer.borderColor=outline;
+ applyOutlineRing(button,pillBorderColor(button.backgroundColor),2);
  if(isConnectButton(button)&&button.alpha<1)button.alpha=1;
 }
 static void persistentBackground(UIButton *self,SEL cmd,UIColor *color){
@@ -397,7 +413,7 @@ static void themeView(UIView *v){
    blur.effect=nil;
      blur.contentView.backgroundColor=panelSurface();
    blur.layer.borderColor=bubbleOutline().CGColor;
-  blur.layer.borderWidth=1;
+  blur.layer.borderWidth=2;   // match the 2px purple bubble outlines
  }
  if([v isKindOfClass:UILabel.class]){
     UILabel *label=(id)v;NSString *old=label.text;
@@ -549,7 +565,7 @@ static void themeGPSView(UIView *view){
  if([view isKindOfClass:UIVisualEffectView.class]){
   UIVisualEffectView *blur=(id)view;blur.effect=nil;
   blur.backgroundColor=panelSurface();blur.contentView.backgroundColor=panelSurface();
-  blur.layer.borderColor=bubbleOutline().CGColor;blur.layer.borderWidth=1;
+  blur.layer.borderColor=bubbleOutline().CGColor;blur.layer.borderWidth=2;   // match the 2px purple bubble outlines
  }
  if([view isKindOfClass:UITextField.class]){
   UITextField *field=(id)view;field.backgroundColor=purpleHighlight();field.textColor=UIColor.whiteColor;
@@ -643,7 +659,7 @@ static void layoutActivationButtons(id owner){
   UIColor *fill=button==activate?limeButton():neutralButton();
   objc_setAssociatedObject(button,&fixedFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   applyButtonFill(button,fill);
-  button.layer.cornerRadius=22;button.layer.borderWidth=2;button.layer.borderColor=pillBorderColor(fill);button.clipsToBounds=YES;
+  button.layer.cornerRadius=22;button.clipsToBounds=YES;applyOutlineRing(button,pillBorderColor(fill),2);
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
   [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
   [button setTitle:button==activate?@"Activate key":@"Open FemBabe bot" forState:UIControlStateNormal];
