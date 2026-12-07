@@ -98,8 +98,8 @@ static void avatarButton(UIButton *button){
  view.frame=CGRectMake((button.bounds.size.width-side)/2,(button.bounds.size.height-side)/2,side,side);
  view.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
  view.clipsToBounds=YES;view.layer.cornerRadius=side/2;
- view.layer.borderColor=bubbleOutline().CGColor;view.layer.borderWidth=1;
-  UIColor *bubble=bubbleFill();
+ UIColor *bubble=bubbleFill();
+ view.layer.borderColor=pillBorderColor(bubble);view.layer.borderWidth=1;
   button.backgroundColor=bubble;button.tintColor=bubble;
   // A native button background layer can cover backgroundColor. Paint the
   // exposed annulus explicitly immediately underneath the avatar instead.
@@ -113,7 +113,7 @@ static void avatarButton(UIButton *button){
   [button.layer insertSublayer:ring below:view.layer];
   [CATransaction commit];
  button.layer.cornerRadius=MIN(button.bounds.size.width,button.bounds.size.height)/2;
- button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1.25;
+ button.layer.borderColor=pillBorderColor(bubble);button.layer.borderWidth=1.25;
  button.clipsToBounds=YES;
  for(NSNumber *state in @[@0,@1,@2,@4,@5]){[button setImage:nil forState:state.unsignedIntegerValue];[button setBackgroundImage:nil forState:state.unsignedIntegerValue];}
  button.imageView.hidden=YES;
