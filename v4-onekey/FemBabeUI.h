@@ -261,7 +261,7 @@ static void applyButtonFill(UIButton *button,UIColor *fill){
   [readable addAttribute:NSForegroundColorAttributeName value:(state.unsignedIntegerValue==UIControlStateDisabled?[UIColor colorWithWhite:0.78 alpha:1]:UIColor.whiteColor) range:NSMakeRange(0,readable.length)];
   [button setAttributedTitle:readable forState:state.unsignedIntegerValue];
  }}
- button.layer.borderColor=pillBorderColor(fill);button.layer.borderWidth=1;
+ button.layer.borderColor=pillBorderColor(fill);button.layer.borderWidth=2;   // 2px so the solid purple dominates the antialiased edge and reads the same on pink/blue/green fills
  // No title shadow (removed at user request); clears any shadow set by 4.0.38.
 
  button.titleLabel.layer.shadowColor=UIColor.blackColor.CGColor;button.titleLabel.layer.shadowOffset=CGSizeMake(0,1);
@@ -308,7 +308,7 @@ static BOOL isDisableButton(UIButton *button){
 // The native panel drops the outline (and fades Connected) on selected buttons; keep both on every button.
 static void keepOutline(UIButton *button){
  CGColorRef outline=pillBorderColor(button.backgroundColor);
- if(button.layer.borderWidth!=1)button.layer.borderWidth=1;
+ if(button.layer.borderWidth!=2)button.layer.borderWidth=2;
  if(!CGColorEqualToColor(button.layer.borderColor,outline))button.layer.borderColor=outline;
  if(isConnectButton(button)&&button.alpha<1)button.alpha=1;
 }
@@ -643,7 +643,7 @@ static void layoutActivationButtons(id owner){
   UIColor *fill=button==activate?limeButton():neutralButton();
   objc_setAssociatedObject(button,&fixedFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   applyButtonFill(button,fill);
-  button.layer.cornerRadius=22;button.layer.borderWidth=1;button.layer.borderColor=pillBorderColor(fill);button.clipsToBounds=YES;
+  button.layer.cornerRadius=22;button.layer.borderWidth=2;button.layer.borderColor=pillBorderColor(fill);button.clipsToBounds=YES;
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
   [button setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
   [button setTitle:button==activate?@"Activate key":@"Open FemBabe bot" forState:UIControlStateNormal];
