@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        set: [old, new]
+        set: [old, new, batch]
     steps:
       - uses: actions/checkout@v4
       - name: Syntax

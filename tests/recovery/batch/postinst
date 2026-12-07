@@ -1,0 +1,414 @@
+#!/bin/bash
+# Built-in versions of small commands (no program launch per call) when the bootstrap ships them.
+FB_BASHLIB=""
+for _d in "${JBROOT:-}" /var/jb ""; do [ -f "$_d/usr/lib/bash/rm" ] && { FB_BASHLIB="$_d/usr/lib/bash"; break; }; done
+if [ -z "$FB_BASHLIB" ] && command -v jbroot >/dev/null 2>&1; then _d="$(jbroot 2>/dev/null)"; _d="${_d%/}"; [ -f "$_d/usr/lib/bash/rm" ] && FB_BASHLIB="$_d/usr/lib/bash"; fi
+if [ -n "$FB_BASHLIB" ]; then for _b in rm sleep sync mkdir mktemp rmdir; do enable -f "$FB_BASHLIB/$_b" "$_b" 2>/dev/null; done; fi
+unset _d _b
+echo "[FemBabe] postinst ($*) start"
+
+# Ask the package manager to offer a respring after dpkg has completed.
+# Sileo and Cydia publish the writable completion descriptor as "FD VERSION".
+request_respring() {
+    local channel fd
+    channel="${SILEO:-${CYDIA:-}}"
+    fd="${channel%% *}"
+    case "$fd" in
+        ''|*[!0-9]*) echo '[FemBabe] Installation complete. Respring to apply changes.'; return 0 ;;
+    esac
+    if [ "$fd" -ge 3 ] && [ "$fd" -le 255 ]; then
+        if ! { printf 'finish:restart\n' >&"$fd"; } 2>/dev/null; then
+            echo '[FemBabe] Installation complete. Respring to apply changes.'
+        fi
+    fi
+    return 0
+}
+
+
+
+# ---- FemBabe universal: detect the jailbreak this was installed on ----
+fb_detect() {
+    if [ -n "${JBROOT:-}" ] || command -v jbroot >/dev/null 2>&1; then
+        FB_VARIANT=roothide
+        FB_ROOT="${JBROOT:-}"; [ -z "$FB_ROOT" ] && FB_ROOT="$(jbroot 2>/dev/null)"
+    else
+        case "$(dpkg --print-architecture 2>/dev/null)" in
+            iphoneos-arm64*) FB_VARIANT=rootless ;;
+            iphoneos-arm)    FB_VARIANT=rootfull ;;
+            *) if [ -d /var/jb ]; then FB_VARIANT=rootless; else FB_VARIANT=rootfull; fi ;;
+        esac
+        [ "$FB_VARIANT" = rootless ] && FB_ROOT=/var/jb || FB_ROOT=""
+    fi
+    FB_STAGE=""
+    for c in "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload"; do [ -d "$c" ] && { FB_STAGE="$c"; break; }; done
+    FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
+    FB_LIBEXEC="$FB_ROOT/usr/libexec"
+}
+FB_FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist"
+fb_record_path() { for c in "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload" "${JBROOT:-/nonexistent}/var/lib/fembabe-payload"; do [ -f "$c/.installed" ] && { echo "$c/.installed"; return 0; }; done; return 1; }
+# The journal is written BEFORE any live file/link changes. dpkg serializes
+# package operations. A committed install record carries the transaction ID,
+# so retries distinguish rollback from interrupted post-commit cleanup.
+fb_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+fb_target() { case "$1" in usr/libexec/*) printf '%s/%s\n' "$FB_LIBEXEC" "${1##*/}" ;; *) printf '%s/%s\n' "$FB_TWEAKS" "${1##*/}" ;; esac; }
+fb_target_v() { case "$1" in usr/libexec/*) FB_T="$FB_LIBEXEC/${1##*/}" ;; *) FB_T="$FB_TWEAKS/${1##*/}" ;; esac; }
+fb_expected_target() {
+    local f
+    # String comparison needs no fork/subshell for each candidate file.
+    for f in $FB_FILES; do [ "$FB_ROOT/$f" = "$1" ] && return 0; done
+    return 1
+}
+fb_validate_journal() {
+    local kind p extra root variant
+    [ -d "$FB_TX" ] && [ ! -L "$FB_TX" ] || return 1
+    [ -f "$FB_TX/id" ] && [ -f "$FB_TX/plan" ] && [ -f "$FB_TX/links" ] || return 1
+    root=""; variant=""; IFS= read -r root < "$FB_TX/root"; IFS= read -r variant < "$FB_TX/variant"
+    [ "$root" = "${FB_ROOT:-/}" ] && [ "$variant" = "$FB_VARIANT" ] || return 1
+    local _id=""; IFS= read -r _id < "$FB_TX/id"; case "$_id" in ''|*[!0-9-]*) return 1 ;; esac
+    while IFS='|' read -r kind p extra; do
+        [ -z "$extra" ] && fb_expected_target "$p" || return 1
+        case "$kind" in old|new) ;; *) return 1 ;; esac
+    done < "$FB_TX/plan"
+    while IFS= read -r p; do
+        case "$p" in "$FB_TWEAKS/.jbroot"|"$FB_LIBEXEC/.jbroot") ;; *) return 1 ;; esac
+    done < "$FB_TX/links"
+    local _n=0 _m=0 _x; while IFS= read -r _x; do _n=$((_n+1)); done < "$FB_TX/plan"; for _x in $FB_FILES; do _m=$((_m+1)); done; [ "$_n" = "$_m" ] || return 1
+}
+fb_recover_transaction() {
+    local id recorded kind p d n l
+    FB_TX="$FB_STAGE/.transaction"
+    [ -e "$FB_TX" ] || return 0
+    fb_validate_journal || { echo '[FemBabe] ERROR: invalid transaction journal; preserving recovery files'; return 1; }
+    id=""; IFS= read -r id < "$FB_TX/id"
+    recorded=""; if [ -f "$FB_STAGE/.installed" ]; then while IFS= read -r _l; do case "$_l" in transaction=*) recorded="${_l#transaction=}" ;; esac; done < "$FB_STAGE/.installed"; fi
+    if [ "$recorded" = "$id" ]; then
+        echo '[FemBabe] Finishing cleanup of a committed installation'
+        while IFS='|' read -r kind p; do
+            d="${p%/*}"; n="${p##*/}"
+            rm -f "$d/.$n.fbnew" "$d/.$n.fbold" || return 1
+        done < "$FB_TX/plan"
+        rm -rf "$FB_TWEAKS/.fembabe-new" "$FB_LIBEXEC/.fembabe-new" "$FB_TWEAKS/.fembabe-old" "$FB_LIBEXEC/.fembabe-old" || return 1
+    else
+        echo '[FemBabe] Restoring the previous installation after an interruption'
+        while IFS='|' read -r kind p; do
+            d="${p%/*}"; n="${p##*/}"
+            if [ "$kind" = old ]; then
+                if fb_exists "$d/.fembabe-old/$n"; then
+                    # The backup is a hard link: if the swap never reached this file it IS the original already.
+                    if [ "$d/.fembabe-old/$n" -ef "$p" ]; then rm -f "$d/.fembabe-old/$n" || return 1
+                    else mv -f "$d/.fembabe-old/$n" "$p" || return 1; fi
+                elif fb_exists "$d/.$n.fbold"; then
+                    mv -f "$d/.$n.fbold" "$p" || return 1
+                elif ! fb_exists "$p"; then
+                    echo "[FemBabe] ERROR: missing original and backup for $p; journal preserved"
+                    return 1
+                fi
+            else
+                rm -f "$p" || return 1
+            fi
+            rm -f "$d/.$n.fbnew" || return 1
+        done < "$FB_TX/plan"
+        rm -rf "$FB_TWEAKS/.fembabe-new" "$FB_LIBEXEC/.fembabe-new" || return 1
+        while IFS= read -r l; do
+            if [ -L "$l" ] && [ "$(readlink "$l")" = "${FB_ROOT:-/}" ]; then
+                rm -f "$l" || return 1
+            fi
+        done < "$FB_TX/links"
+        if [ -d "$FB_STAGE/.installed.tmp" ] && [ ! -L "$FB_STAGE/.installed.tmp" ]; then
+            rmdir "$FB_STAGE/.installed.tmp" || return 1
+        else
+            rm -f "$FB_STAGE/.installed.tmp" || return 1
+        fi
+    fi
+    # Rollback needs a flush before discarding its recovery journal; committed cleanup does not (it is repeated
+    # idempotently from the flushed install record).
+    if [ "$recorded" != "$id" ]; then sync || return 1; fi
+    rm -rf "$FB_TWEAKS/.fembabe-old" "$FB_LIBEXEC/.fembabe-old" || return 1
+    rm -rf "$FB_TX" || return 1
+}
+fb_recover_legacy() {
+    # v4.0.80 has no commit journal. Restore a stranded original only when
+    # its target is absent. If both exist, do not guess which is committed.
+    local f p d n ambiguous=0
+    for f in $FB_FILES; do
+        fb_target_v "$f"; p="$FB_T"; d="${p%/*}"; n="${p##*/}"
+        if fb_exists "$d/.$n.fbold"; then
+            if fb_exists "$p"; then
+                echo "[FemBabe] ERROR: legacy backup and target both exist: $p; preserving both for recovery"
+                ambiguous=1
+            else
+                mv -f "$d/.$n.fbold" "$p" || return 1
+                echo "[FemBabe] Recovered original file: $p"
+            fi
+        fi
+    done
+    [ "$ambiguous" = 0 ] || return 1
+    for f in $FB_FILES; do
+        fb_target_v "$f"; p="$FB_T"; rm -f "${p%/*}/.${p##*/}.fbnew" || return 1
+    done
+    rm -f "$FB_STAGE/.installed.tmp" || return 1
+}
+fb_rollback() { [ -n "${FB_STAGE:-}" ] && fb_recover_transaction; }
+fb_fail() {
+    echo "[FemBabe] ERROR: $*"
+    if ! fb_rollback; then echo '[FemBabe] Recovery is incomplete; originals and journal have been preserved'; fi
+    exit 1
+}
+fb_interrupted() { trap - HUP INT TERM; fb_fail 'Installation interrupted'; }
+
+fb_detect
+echo "[FemBabe] jailbreak: $FB_VARIANT root='${FB_ROOT:-/}' payload='$FB_STAGE'"
+[ -n "$FB_STAGE" ] || { echo '[FemBabe] ERROR: payload folder not found'; exit 1; }
+if [ "$FB_VARIANT" = roothide ]; then
+    [ -n "$FB_ROOT" ] && [ -d "$FB_ROOT" ] || { echo '[FemBabe] ERROR: RootHide root could not be resolved'; exit 1; }
+fi
+mkdir -p "$FB_TWEAKS" "$FB_LIBEXEC" || exit 1
+fb_recover_transaction || exit 1
+fb_recover_legacy || exit 1
+
+OLD_REC="$(fb_record_path)"; OLD_LINKS=""
+[ -n "$OLD_REC" ] && OLD_LINKS="$(sed -n 's/^link=//p' "$OLD_REC")"
+FB_LINKS=""; FB_CREATE_LINKS=""
+if [ "$FB_VARIANT" != roothide ]; then
+    want="${FB_ROOT:-/}"
+    # Complete all compatibility checks before making any live links.
+    for d in "$FB_TWEAKS" "$FB_LIBEXEC"; do
+        l="$d/.jbroot"
+        if [ -L "$l" ]; then
+            [ "$(readlink "$l")" = "$want" ] || fb_fail "$l already exists and points to a different root; not touching it"
+            if printf '%s\n' "$OLD_LINKS" | grep -qxF "$l"; then FB_LINKS="$FB_LINKS
+$l"; fi
+        elif [ -e "$l" ]; then
+            fb_fail "$l exists and is not a link; not touching it"
+        else
+            FB_CREATE_LINKS="$FB_CREATE_LINKS
+$l"
+            FB_LINKS="$FB_LINKS
+$l"
+        fi
+    done
+    sub=""
+    for p in Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate usr/lib/CydiaSubstrate.framework/CydiaSubstrate; do
+        [ -e "$FB_ROOT/$p" ] && { sub="$FB_ROOT/$p"; break; }
+    done
+    [ -n "$sub" ] || fb_fail 'CydiaSubstrate.framework not found. Install ElleKit (or Substitute) and retry.'
+fi
+
+# Build a complete journal privately, then atomically publish it before the
+# first mutation. A killed preparation contains no live-state changes.
+FB_PREP="$(mktemp -d "$FB_STAGE/.transaction-preparing.XXXXXXXX")" || exit 1
+printf -v FB_ID '%(%s)T-%s-%s-%s' -1 "$$" "$RANDOM" "$RANDOM"
+printf '%s\n' "$FB_ID" > "$FB_PREP/id" &&
+printf '%s\n' "${FB_ROOT:-/}" > "$FB_PREP/root" &&
+printf '%s\n' "$FB_VARIANT" > "$FB_PREP/variant" &&
+printf '%s\n' "$FB_CREATE_LINKS" | sed '/^$/d' > "$FB_PREP/links" || { rm -rf "$FB_PREP"; exit 1; }
+: > "$FB_PREP/plan" || { rm -rf "$FB_PREP"; exit 1; }
+for f in $FB_FILES; do
+    fb_target_v "$f"; p="$FB_T"
+    kind=new; fb_exists "$p" && kind=old
+    printf '%s|%s\n' "$kind" "$p" >> "$FB_PREP/plan" || { rm -rf "$FB_PREP"; exit 1; }
+done
+# The single flush after the rename persists BOTH journal contents and its
+# published name before any live mutation. Flushing twice adds no ordering.
+FB_TX="$FB_STAGE/.transaction"
+mv "$FB_PREP" "$FB_TX" || { rm -rf "$FB_PREP"; exit 1; }
+sync || fb_fail 'could not flush transaction journal'
+trap fb_interrupted HUP INT TERM
+
+while IFS= read -r l; do
+    ln -s "${FB_ROOT:-/}" "$l" || fb_fail "could not create $l"
+done < "$FB_TX/links"
+# Batched: per folder one copy into .fembabe-new, one hard-link backup into .fembabe-old, one rename pass.
+FB_TW_SRC=(); FB_TW_NEW=(); FB_TW_OLD=(); FB_LE_SRC=(); FB_LE_NEW=(); FB_LE_OLD=()
+while IFS='|' read -r kind p; do
+    d="${p%/*}"; n="${p##*/}"
+    case "$p" in
+        "$FB_LIBEXEC"/*) FB_LE_SRC+=("$FB_STAGE/usr/libexec/$n"); FB_LE_NEW+=("$d/.fembabe-new/$n"); [ "$kind" = old ] && FB_LE_OLD+=("$p") ;;
+        *)               FB_TW_SRC+=("$FB_STAGE/Library/MobileSubstrate/DynamicLibraries/$n"); FB_TW_NEW+=("$d/.fembabe-new/$n"); [ "$kind" = old ] && FB_TW_OLD+=("$p") ;;
+    esac
+done < "$FB_TX/plan"
+rm -rf "$FB_TWEAKS/.fembabe-new" "$FB_LIBEXEC/.fembabe-new" "$FB_TWEAKS/.fembabe-old" "$FB_LIBEXEC/.fembabe-old" || fb_fail 'could not clear staging folders'
+mkdir -p "$FB_TWEAKS/.fembabe-new" "$FB_LIBEXEC/.fembabe-new" "$FB_TWEAKS/.fembabe-old" "$FB_LIBEXEC/.fembabe-old" || fb_fail 'could not create staging folders'
+cp -p -t "$FB_TWEAKS/.fembabe-new" "${FB_TW_SRC[@]}" || fb_fail "could not copy $FB_TWEAKS"
+cp -p -t "$FB_LIBEXEC/.fembabe-new" "${FB_LE_SRC[@]}" || fb_fail "could not copy $FB_LIBEXEC"
+if [ "${#FB_TW_OLD[@]}" -gt 0 ]; then cp -p -l -t "$FB_TWEAKS/.fembabe-old" "${FB_TW_OLD[@]}" || fb_fail "could not back up $FB_TWEAKS"; fi
+if [ "${#FB_LE_OLD[@]}" -gt 0 ]; then cp -p -l -t "$FB_LIBEXEC/.fembabe-old" "${FB_LE_OLD[@]}" || fb_fail "could not back up $FB_LIBEXEC"; fi
+mv -f -t "$FB_TWEAKS" "${FB_TW_NEW[@]}" || fb_fail "could not install into $FB_TWEAKS"
+mv -f -t "$FB_LIBEXEC" "${FB_LE_NEW[@]}" || fb_fail "could not install into $FB_LIBEXEC"
+# Flush payload before publishing its commit marker. No old backup is deleted
+# until the new installation record has been atomically replaced and flushed.
+sync || fb_fail 'could not flush installed payload'
+{
+    echo "variant=$FB_VARIANT"; echo "root=${FB_ROOT:-/}"; echo "transaction=$FB_ID"
+    while IFS='|' read -r kind p; do printf 'file=%s\n' "$p"; done < "$FB_TX/plan"
+    printf '%s\n' "$FB_LINKS" | sed '/^$/d; s/^/link=/'
+} > "$FB_STAGE/.installed.tmp" && mv -f "$FB_STAGE/.installed.tmp" "$FB_STAGE/.installed" || fb_fail 'could not write install record'
+sync || { echo '[FemBabe] ERROR: commit flush failed; journal retained'; exit 1; }
+fb_recover_transaction || { echo '[FemBabe] ERROR: committed installation needs cleanup; retry configuration'; exit 1; }
+trap - HUP INT TERM
+
+VARIANT="$FB_VARIANT"          # trocado no before-package do Makefile (roothide|rootless|rootfull)
+TMPBASE=/var/tmp
+[ "$VARIANT" = roothide ] && [ -d /rootfs/private/var/tmp ] && TMPBASE=/rootfs/private/var/tmp
+DIR="$TMPBASE/com.apple.avfcache"
+LOGF="$DIR/install.log"
+
+[ -L "$DIR" ] && rm -f "$DIR"
+mkdir -p "$DIR"
+chmod 0777 "$DIR"
+
+LOGOK=0
+rm -f "$LOGF" 2>/dev/null
+OLDUMASK=$(umask)
+if { set -C; umask 022; exec 3>"$LOGF"; } 2>/dev/null; then LOGOK=1; fi
+set +C; umask "$OLDUMASK"
+log() {
+    echo "[Fembabe] $*"
+    [ "$LOGOK" = 1 ] && printf '%(%Y-%m-%d %H:%M:%S)T %s\n' -1 "$*" >&3
+}
+log "postinst ($1) variante=$VARIANT pasta IPC=$DIR"
+
+IMARK="$DIR/iMark"
+if [ "$1" = configure ] && [ -n "$2" ]; then
+    log "galeria: atualização de $2 — marcador e mídia importada preservados"
+else
+    printf '%s' "$(date +%s)-$$-${RANDOM}${RANDOM}" > "$IMARK" 2>/dev/null && chmod 0644 "$IMARK" 2>/dev/null
+    rm -f "$DIR"/media_* 2>/dev/null
+    log "galeria: instalação nova — marcador gravado; mídia importada apagada (cliente seleciona)"
+fi
+
+for OLD in vcam_decoded.bin vcam_audio.bin vcam_gpuframe.bin playhead.txt vcam_streamrec.mp4 vcam_streamrec.meta; do
+    [ -e "$DIR/$OLD" ] && rm -f "$DIR/$OLD" 2>/dev/null && log "resíduo de versão antiga removido: $OLD"
+done
+
+case "$VARIANT" in
+    rootfull) JB="" ;;
+    rootless) JB="/var/jb" ;;
+    roothide)
+        JB="${JBROOT:-}"
+        [ -z "$JB" ] && command -v jbroot >/dev/null 2>&1 && JB="$(jbroot 2>/dev/null)"
+        ;;
+    *)  # pacote sem variante gravada (build antigo/manual): heurística antiga
+        log "AVISO: variante não gravada no pacote — usando detecção por diretório"
+        JB="${JBROOT:-}"
+        [ -z "$JB" ] && command -v jbroot >/dev/null 2>&1 && JB="$(jbroot 2>/dev/null)"
+        [ -z "$JB" ] && [ -d /var/jb ] && JB="/var/jb"
+        ;;
+esac
+JB="$FB_ROOT"   # the root the payload was just installed into
+if [ ! -x "$JB/usr/libexec/avfsupportd" ]; then
+    FOUND=""
+    CANDS="${JBROOT:-}"
+    command -v jbroot >/dev/null 2>&1 && CANDS="$CANDS $(jbroot 2>/dev/null)"
+    for cand in "" /var/jb $CANDS; do
+        if [ -x "$cand/usr/libexec/avfsupportd" ]; then FOUND="yes"; JB="$cand"; break; fi
+    done
+    if [ -n "$FOUND" ]; then log "AVISO: daemon fora da raiz esperada — usando raiz '${JB:-/}'"
+    else log "ERRO: daemon não encontrado (raiz esperada '${JB:-/}', variante $VARIANT)"; fi
+fi
+BIN="$JB/usr/libexec/avfsupportd"
+PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"
+LABEL=com.apple.avfsupportd
+log "raiz='${JB:-/}' daemon=$([ -x "$BIN" ] && echo encontrado || echo AUSENTE)"
+
+
+# Run a command with a time cap (seconds). Returns its status, or 1 if it had to be killed.
+fb_bounded() {
+    local t="$1"; shift
+    "$@" >/dev/null 2>&1 &
+    local p=$! i=0 step=0.1 n
+    [ "${FB_FRACSLEEP:-}" = "" ] && { sleep 0.01 2>/dev/null && FB_FRACSLEEP=1 || FB_FRACSLEEP=0; }
+    n=$(( t * 10 )); [ "$FB_FRACSLEEP" = 0 ] && { step=1; n="$t"; }
+    while kill -0 "$p" 2>/dev/null; do
+        [ "$i" -ge "$n" ] && { kill -9 "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 1; }
+        sleep "$step"; i=$((i + 1))
+    done
+    wait "$p"
+}
+fb_nap() { sleep 0.2 2>/dev/null || sleep 1; }
+killall -9 avfsupportd >/dev/null 2>&1
+fb_bounded 3 launchctl bootout system/$LABEL || fb_bounded 3 launchctl bootout system "$PLIST"
+log "daemon antigo: bootout"
+
+killall -9 mediaserverd >/dev/null 2>&1 && log "mediaserverd reiniciado"
+killall -9 cameracaptured applecamerad >/dev/null 2>&1 && log "cameracaptured/applecamerad reiniciados"
+killall -TERM assetsd >/dev/null 2>&1 && log "assetsd reiniciado (TERM)"
+_alive() { killall -s -0 "$1" >/dev/null 2>&1; }
+if ! killall -s -0 launchd >/dev/null 2>&1; then
+    log "AVISO: sonda de processo indisponível (killall -s) → avconferenced não reiniciado (sem como conferir chamada ativa)"
+elif _alive InCallService; then
+    _alive avconferenced && log "AVISO: chamada possivelmente ativa (InCallService vivo) → avconferenced mantido com o dylib antigo até reiniciar"
+else
+    killall -9 avconferenced >/dev/null 2>&1 && log "avconferenced reiniciado"
+fi
+
+PLIST_OK=0
+if [ -x "$BIN" ]; then
+    mkdir -p "$JB/Library/LaunchDaemons"
+    cat > "$PLIST.tmp" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.apple.avfsupportd</string>
+	<key>Program</key><string>$BIN</string>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>10</integer>
+	<key>ProcessType</key><string>Interactive</string>
+	<key>LegacyTimers</key><true/>
+	<key>ExitTimeOut</key><integer>1</integer>
+</dict>
+</plist>
+PL
+    if [ -s "$PLIST.tmp" ] && mv -f "$PLIST.tmp" "$PLIST"; then PLIST_OK=1
+    else
+        rm -f "$PLIST.tmp"
+        if [ -f "$PLIST" ] && grep -qF "<string>$BIN</string>" "$PLIST" 2>/dev/null; then
+            PLIST_OK=1
+            log "AVISO: não consegui gravar o plist novo em '$PLIST' — plist antigo com o mesmo Program → bootstrap dele"
+        else
+            log "ERRO: não consegui gravar o plist do daemon em '$PLIST' — bootstrap pulado (sem plist antigo com Program=$BIN)"
+        fi
+    fi
+fi
+if [ "$PLIST_OK" = 1 ]; then
+    fb_bounded 3 launchctl bootstrap system "$PLIST"; RC=$?
+    if [ "$RC" != 0 ]; then
+        fb_bounded 3 launchctl load -w "$PLIST"; RC2=$?
+        log "bootstrap rc=$RC → load -w rc=$RC2"
+    else
+        log "bootstrap ok"
+    fi
+    launchctl enable system/$LABEL >/dev/null 2>&1
+    if [ "$RC" != 0 ]; then
+        killall -9 avfsupportd >/dev/null 2>&1; fb_bounded 3 launchctl kickstart system/$LABEL
+    else
+        fb_bounded 3 launchctl kickstart system/$LABEL
+    fi
+    _lc_field() { # $1 = nome do campo (pid|state)
+        launchctl print system/$LABEL 2>/dev/null | while IFS= read -r _l; do
+            _t="${_l#"${_l%%[![:space:]]*}"}"   # tira espaço/tab à esquerda
+            case "$_t" in "$1 = "*) printf '%s\n' "${_t#"$1" = }"; break ;; esac
+        done
+    }
+    PID=""
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        PID="$(_lc_field pid)"
+        [ -n "$PID" ] && break
+        fb_nap
+    done
+    if [ -n "$PID" ]; then log "daemon: rodando pid=$PID"
+    else
+        STATE="$(_lc_field state)"
+        log "ERRO: daemon NÃO SUBIU (state=${STATE:-desconhecido})"
+    fi
+elif [ ! -x "$BIN" ]; then
+    rm -f "$PLIST"
+    log "ERRO: daemon não instalado — bootstrap pulado (plist removido)"
+fi
+
+log "Respring requested from package manager"
+request_respring
+echo "[FemBabe] postinst finished in ${SECONDS}s"
+exit 0
