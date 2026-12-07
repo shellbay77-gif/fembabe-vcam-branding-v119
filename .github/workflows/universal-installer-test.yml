@@ -1,5 +1,10 @@
 name: Universal installer test
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'tests/universal/**'
+      - '.github/workflows/universal-installer-test.yml'
 jobs:
   test:
     runs-on: ubuntu-latest
