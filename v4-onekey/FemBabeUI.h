@@ -21,18 +21,20 @@ static UIColor *neutralButton(void){return [UIColor colorWithDisplayP3Red:0.30 g
 static UIColor *resetButton(void){return [UIColor colorWithDisplayP3Red:0.95 green:0.30 blue:0.62 alpha:1];}   // vibrant pink, Display P3 like the green
 // "Open FemBabe bot": lime green, white text stays readable (~3:1).
 static UIColor *limeButton(void){return actionBlue();}
-static UIColor *bubbleOutline(void){return [UIColor colorWithDisplayP3Red:0.72 green:0.28 blue:1.0 alpha:1];}   // bright neon purple (wide gamut) outline
+static UIColor *bubbleOutline(void){return [UIColor colorWithDisplayP3Red:0.35 green:0.95 blue:1.0 alpha:1];}   // bright neon baby blue (wide gamut): panel outer border, avatar ring, fields
+static UIColor *bubblePurple(void){return [UIColor colorWithDisplayP3Red:0.72 green:0.28 blue:1.0 alpha:1];}   // bright neon purple: the bubble-button outlines
 __attribute__((unused)) static UIColor *buttonOutline(void){return [UIColor colorWithDisplayP3Red:0.70 green:0.52 blue:1.0 alpha:1];}   // light purple (legacy, superseded by light-blue/green bubble borders)
 // Bubble borders: light blue on every bubble, neon green on the pink (Disable / Logout) bubbles.
-static UIColor *neonGreenOutline(void){return [UIColor colorWithDisplayP3Red:0.22 green:1.0 blue:0.35 alpha:1];}
-static BOOL fillIsPink(UIColor *fill){
+__attribute__((unused)) static UIColor *neonGreenOutline(void){return [UIColor colorWithDisplayP3Red:0.22 green:1.0 blue:0.35 alpha:1];}
+__attribute__((unused)) static BOOL fillIsPink(UIColor *fill){
  if(!fill)return NO;
  CGFloat r=0,g=0,b=0,a=0;
  if(![fill getRed:&r green:&g blue:&b alpha:&a])return NO;
  return r>0.80&&g<0.50&&b>0.45&&b<0.82;   // the vibrant pink of resetButton
 }
 static CGColorRef pillBorderColor(UIColor *fill){
- return fillIsPink(fill)?neonGreenOutline().CGColor:bubbleOutline().CGColor;
+ (void)fill;   // all bubble buttons (pink included) use the neon purple outline
+ return bubblePurple().CGColor;
 }
 // Floating bubble fill while Gallery mode is active (light blue instead of purple).
 static UIColor *galleryBubble(void){return [UIColor colorWithRed:96.0/255 green:178.0/255 blue:245.0/255 alpha:1];}
@@ -99,7 +101,7 @@ static void avatarButton(UIButton *button){
  view.autoresizingMask=UIViewAutoresizingFlexibleLeftMargin|UIViewAutoresizingFlexibleRightMargin|UIViewAutoresizingFlexibleTopMargin|UIViewAutoresizingFlexibleBottomMargin;
  view.clipsToBounds=YES;view.layer.cornerRadius=side/2;
  UIColor *bubble=bubbleFill();
- view.layer.borderColor=pillBorderColor(bubble);view.layer.borderWidth=1;
+ view.layer.borderColor=bubbleOutline().CGColor;view.layer.borderWidth=1;   // avatar ring: baby blue
   button.backgroundColor=bubble;button.tintColor=bubble;
   // A native button background layer can cover backgroundColor. Paint the
   // exposed annulus explicitly immediately underneath the avatar instead.
@@ -113,7 +115,7 @@ static void avatarButton(UIButton *button){
   [button.layer insertSublayer:ring below:view.layer];
   [CATransaction commit];
  button.layer.cornerRadius=MIN(button.bounds.size.width,button.bounds.size.height)/2;
- button.layer.borderColor=pillBorderColor(bubble);button.layer.borderWidth=1.25;
+ button.layer.borderColor=bubbleOutline().CGColor;button.layer.borderWidth=1.25;   // avatar ring: baby blue
  button.clipsToBounds=YES;
  for(NSNumber *state in @[@0,@1,@2,@4,@5]){[button setImage:nil forState:state.unsignedIntegerValue];[button setBackgroundImage:nil forState:state.unsignedIntegerValue];}
  button.imageView.hidden=YES;
