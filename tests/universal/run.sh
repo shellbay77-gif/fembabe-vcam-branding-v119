@@ -27,7 +27,8 @@ setup() {  # $1 variant -> sets T R STAGEBASE, creates staged payload (+ substra
 run() {  # $1 = pi|pr, $2 = dpkg arg ; returns script exit code
     local arch; case $V in rootless) arch=iphoneos-arm64;; rootfull) arch=iphoneos-arm;; *) arch=iphoneos-arm64e;; esac
     local jb=""; [ $V = roothide ] && jb="export JBROOT='${JBR:-$R}';"
-    ( unset JBROOT; eval "$jb"; dpkg(){ echo $arch; }; set -- "$2"; . "$T/$1.sh" ) > "$T/log" 2>&1
+    local script="$T/$1.sh"
+    ( unset JBROOT; eval "$jb"; dpkg(){ echo $arch; }; set -- "$2"; . "$script" ) > "$T/log" 2>&1
 }
 D() { echo "$R/Library/MobileSubstrate/DynamicLibraries"; }
 X() { echo "$R/usr/libexec"; }
