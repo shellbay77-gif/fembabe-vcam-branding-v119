@@ -39,7 +39,13 @@ fb_detect() {
     FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
     FB_LIBEXEC="$FB_ROOT/usr/libexec"
 }
-fb_fail() { echo "[Fembabe] ERROR: $*"; exit 1; }
+FB_NEWLINKS=""; FB_NEWFILES=""
+# Undo everything this run created (links and files that did not exist before), then stop.
+fb_rollback() {
+    for l in $FB_NEWLINKS; do [ -L "$l" ] && rm -f "$l"; done
+    printf '%s\n' "$FB_NEWFILES" | while IFS= read -r p; do [ -n "$p" ] && rm -f "$p" "${p%/*}/.${p##*/}.fbnew"; done
+}
+fb_fail() { echo "[Fembabe] ERROR: $*"; fb_rollback 2>/dev/null; exit 1; }
 FB_FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist"
 # Install record (outside dpkg's file list, inside the staging folder): one key=value per line.
 #   variant=, root=, file=<absolute path we copied>, link=<absolute path of a .jbroot link WE created>
@@ -85,6 +91,7 @@ case "$VARIANT" in
         if [ "$VARIANT" != roothide ] && [ -z "$JB" ] && [ -d /var/jb ]; then JB="/var/jb"; fi
         ;;
 esac
+[ -n "$REC" ] && JB="$FB_ROOT"   # recorded install root, not re-detected
 PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"
 LABEL=com.apple.avfsupportd
 

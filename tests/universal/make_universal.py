@@ -36,7 +36,13 @@ fb_detect() {
     FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
     FB_LIBEXEC="$FB_ROOT/usr/libexec"
 }
-fb_fail() { echo "[Fembabe] ERROR: $*"; exit 1; }
+FB_NEWLINKS=""; FB_NEWFILES=""
+# Undo everything this run created (links and files that did not exist before), then stop.
+fb_rollback() {
+    for l in $FB_NEWLINKS; do [ -L "$l" ] && rm -f "$l"; done
+    printf '%s\n' "$FB_NEWFILES" | while IFS= read -r p; do [ -n "$p" ] && rm -f "$p" "${p%/*}/.${p##*/}.fbnew"; done
+}
+fb_fail() { echo "[Fembabe] ERROR: $*"; fb_rollback 2>/dev/null; exit 1; }
 FB_FILES="@FILES@"
 # Install record (outside dpkg's file list, inside the staging folder): one key=value per line.
 #   variant=, root=, file=<absolute path we copied>, link=<absolute path of a .jbroot link WE created>
@@ -53,7 +59,7 @@ fi
 OLD_REC="$(fb_record_path)"; OLD_LINKS=""
 [ -n "$OLD_REC" ] && OLD_LINKS="$(sed -n 's/^link=//p' "$OLD_REC")"
 mkdir -p "$FB_TWEAKS" "$FB_LIBEXEC" || fb_fail "cannot create $FB_TWEAKS / $FB_LIBEXEC"
-FB_LINKS=""; FB_NEWLINKS=""
+FB_LINKS=""
 if [ "$FB_VARIANT" != roothide ]; then
     # The engine finds CydiaSubstrate only through @loader_path/.jbroot/{Library/Frameworks,usr/lib}.
     want="${FB_ROOT:-/}"
@@ -76,7 +82,6 @@ $l"; FB_NEWLINKS="$FB_NEWLINKS $l"
         [ -e "$FB_TWEAKS/.jbroot/$p" ] && { sub="$FB_TWEAKS/.jbroot/$p"; break; }
     done
     if [ -z "$sub" ]; then
-        for l in $FB_NEWLINKS; do rm -f "$l"; done
         fb_fail "CydiaSubstrate.framework not found under '${FB_ROOT:-/}' (Library/Frameworks or usr/lib). Install ElleKit (or Substitute) and retry."
     fi
     echo "[Fembabe] substrate: $sub"
@@ -85,7 +90,9 @@ FB_INSTALLED=""
 for f in $FB_FILES; do
     case "$f" in usr/libexec/*) dest="$FB_LIBEXEC" ;; *) dest="$FB_TWEAKS" ;; esac
     n="${f##*/}"
-    cp -p "$FB_STAGE/$f" "$dest/.$n.fbnew" && mv -f "$dest/.$n.fbnew" "$dest/$n" || fb_fail "could not install $dest/$n"
+    [ -e "$dest/$n" ] || FB_NEWFILES="$FB_NEWFILES
+$dest/$n"
+    cp -p "$FB_STAGE/$f" "$dest/.$n.fbnew" && mv -f "$dest/.$n.fbnew" "$dest/$n" || { rm -f "$dest/.$n.fbnew"; fb_fail "could not install $dest/$n"; }
     FB_INSTALLED="$FB_INSTALLED
 file=$dest/$n"
 done
@@ -172,10 +179,16 @@ for name, data in parts:
                         key = b'VARIANT="roothide"'
                         assert v.count(key) == 1
                         v = v.replace(key, (detect + INSTALL).encode() + b'\nVARIANT="$FB_VARIANT"')
+                        k2 = b'if [ ! -x "$JB/usr/libexec/avfsupportd" ]; then'
+                        assert v.count(k2) == 1
+                        v = v.replace(k2, b'JB="$FB_ROOT"   # the root the payload was just installed into\n' + k2)
                     elif p == 'postrm':
                         key = b'VARIANT="roothide"'
                         assert v.count(key) == 1
                         v = v.replace(key, (detect + REMOVE).encode() + b'\nVARIANT="$FB_VARIANT"')
+                        k2 = b'PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"'
+                        assert v.count(k2) == 1
+                        v = v.replace(k2, b'[ -n "$REC" ] && JB="$FB_ROOT"   # recorded install root, not re-detected\n' + k2)
                 else:
                     if not entry.isfile(): continue          # staging dirs were added above
                     m.name = './' + STAGE + '/' + p

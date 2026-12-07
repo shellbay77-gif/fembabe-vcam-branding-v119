@@ -37,7 +37,13 @@ fb_detect() {
     FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
     FB_LIBEXEC="$FB_ROOT/usr/libexec"
 }
-fb_fail() { echo "[Fembabe] ERROR: $*"; exit 1; }
+FB_NEWLINKS=""; FB_NEWFILES=""
+# Undo everything this run created (links and files that did not exist before), then stop.
+fb_rollback() {
+    for l in $FB_NEWLINKS; do [ -L "$l" ] && rm -f "$l"; done
+    printf '%s\n' "$FB_NEWFILES" | while IFS= read -r p; do [ -n "$p" ] && rm -f "$p" "${p%/*}/.${p##*/}.fbnew"; done
+}
+fb_fail() { echo "[Fembabe] ERROR: $*"; fb_rollback 2>/dev/null; exit 1; }
 FB_FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist"
 # Install record (outside dpkg's file list, inside the staging folder): one key=value per line.
 #   variant=, root=, file=<absolute path we copied>, link=<absolute path of a .jbroot link WE created>
@@ -52,7 +58,7 @@ fi
 OLD_REC="$(fb_record_path)"; OLD_LINKS=""
 [ -n "$OLD_REC" ] && OLD_LINKS="$(sed -n 's/^link=//p' "$OLD_REC")"
 mkdir -p "$FB_TWEAKS" "$FB_LIBEXEC" || fb_fail "cannot create $FB_TWEAKS / $FB_LIBEXEC"
-FB_LINKS=""; FB_NEWLINKS=""
+FB_LINKS=""
 if [ "$FB_VARIANT" != roothide ]; then
     # The engine finds CydiaSubstrate only through @loader_path/.jbroot/{Library/Frameworks,usr/lib}.
     want="${FB_ROOT:-/}"
@@ -75,7 +81,6 @@ $l"; FB_NEWLINKS="$FB_NEWLINKS $l"
         [ -e "$FB_TWEAKS/.jbroot/$p" ] && { sub="$FB_TWEAKS/.jbroot/$p"; break; }
     done
     if [ -z "$sub" ]; then
-        for l in $FB_NEWLINKS; do rm -f "$l"; done
         fb_fail "CydiaSubstrate.framework not found under '${FB_ROOT:-/}' (Library/Frameworks or usr/lib). Install ElleKit (or Substitute) and retry."
     fi
     echo "[Fembabe] substrate: $sub"
@@ -84,7 +89,9 @@ FB_INSTALLED=""
 for f in $FB_FILES; do
     case "$f" in usr/libexec/*) dest="$FB_LIBEXEC" ;; *) dest="$FB_TWEAKS" ;; esac
     n="${f##*/}"
-    cp -p "$FB_STAGE/$f" "$dest/.$n.fbnew" && mv -f "$dest/.$n.fbnew" "$dest/$n" || fb_fail "could not install $dest/$n"
+    [ -e "$dest/$n" ] || FB_NEWFILES="$FB_NEWFILES
+$dest/$n"
+    cp -p "$FB_STAGE/$f" "$dest/.$n.fbnew" && mv -f "$dest/.$n.fbnew" "$dest/$n" || { rm -f "$dest/.$n.fbnew"; fb_fail "could not install $dest/$n"; }
     FB_INSTALLED="$FB_INSTALLED
 file=$dest/$n"
 done
@@ -141,6 +148,7 @@ case "$VARIANT" in
         [ -z "$JB" ] && [ -d /var/jb ] && JB="/var/jb"
         ;;
 esac
+JB="$FB_ROOT"   # the root the payload was just installed into
 if [ ! -x "$JB/usr/libexec/avfsupportd" ]; then
     FOUND=""
     CANDS="${JBROOT:-}"

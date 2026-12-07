@@ -94,5 +94,35 @@ setup rootfull nosub; mkdir -p "$R/usr/lib/CydiaSubstrate.framework"; echo s > "
 run pi configure && ok "install exit 0" || { bad "install failed"; cat "$T/log"; }
 rm -rf "$T"
 
+echo "== rootless: conflict at the SECOND link (libexec) -> first new link rolled back"
+setup rootless; mkdir -p "$(X)"; ln -s /elsewhere "$(X)/.jbroot"
+run pi configure && bad "install should fail" || ok "install refused"
+[ ! -L "$(D)/.jbroot" ] && ok "tweaks link we had just created was removed" || bad "first link left behind"
+[ "$(readlink "$(X)/.jbroot")" = /elsewhere ] && ok "foreign libexec link untouched" || bad "foreign link changed"
+nofiles && ok "nothing copied" || bad "files copied"
+rm -rf "$T"
+
+echo "== rootless: copy fails halfway on a fresh install -> files and links rolled back"
+setup rootless; rm "$SB/var/lib/fembabe-payload/Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib"
+run pi configure && bad "install should fail" || ok "install refused"
+grep -q "could not install" "$T/log" && ok "clear message" || bad "no message"
+nofiles && ok "already-copied files removed" || bad "partial files left: $(ls -A "$(D)")"
+ls -A "$(D)" | grep -q fbnew && bad "temp files left" || ok "no temp files left"
+[ ! -L "$(D)/.jbroot" ] && [ ! -L "$(X)/.jbroot" ] && ok "new links removed" || bad "links left"
+[ ! -e "$SB/var/lib/fembabe-payload/.installed" ] && ok "no record written" || bad "record written"
+rm -rf "$T"
+
+echo "== upgrade where the copy fails -> previous install left intact"
+setup rootless; run pi configure && ok "first install" || bad "first install failed"
+rm "$SB/var/lib/fembabe-payload/Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib"
+run pi configure && bad "upgrade should fail" || ok "upgrade refused"
+allfiles && ok "previous files still in place" || bad "previous files removed"
+[ -L "$(D)/.jbroot" ] && grep -q '^link=' "$SB/var/lib/fembabe-payload/.installed" && ok "previous links + record intact" || bad "previous links/record damaged"
+rm -rf "$T"
+
+echo "== daemon plist uses the recorded root"
+grep -B1 -F 'PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"' "$HERE/postrm" | grep -qF '[ -n "$REC" ] && JB="$FB_ROOT"' && ok "postrm: JB = recorded root before plist removal" || bad "postrm re-detects root for the plist"
+grep -B1 -F 'if [ ! -x "$JB/usr/libexec/avfsupportd" ]; then' "$HERE/postinst" | grep -qF 'JB="$FB_ROOT"' && ok "postinst: JB = install root before daemon setup" || bad "postinst re-detects root for the daemon"
+
 echo; echo "RESULT: $PASS passed, $FAILN failed"
 [ $FAILN -eq 0 ]
