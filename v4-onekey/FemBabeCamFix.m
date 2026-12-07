@@ -83,8 +83,9 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
     }
     if ((caller == vcBase + 0xa870 || caller == vcBase + 0xa9bc) && destination && image) {
         size_t dw = CVPixelBufferGetWidth((CVPixelBufferRef)destination), dh = CVPixelBufferGetHeight((CVPixelBufferRef)destination);
-        // Anchor the crop to the image's real content rect: after a 90/270 rotation the image's origin is no longer
-        // (0,0), so cropping by width/height alone pushes the picture into a corner. The extent gives the true box.
+        // origRender fits the image's whole extent into the target box, so to fill (not fit) we must actually crop
+        // the image's extent to the destination's aspect, centred. Shifting alone left the full square to be fitted,
+        // which is where the bars came from. imageByCroppingToRect shrinks the extent so the fit becomes a fill.
         CGRect ext = [(__bridge CIImage *)image extent];
         double cw = ext.size.width, ch = ext.size.height;
         if (dw > 1 && dh > 1 && cw >= 2 && ch >= 2 && !isinf(cw) && !isinf(ch)) {
@@ -92,12 +93,9 @@ static uint64_t renderHook(void *destination, void *image, uint64_t width, uint6
             if (mismatch > 0.02) {
                 double w = cw, h = ch;
                 if (source > target) w = ch * target; else h = cw / target;
-                double dx = ext.origin.x + (cw - w) / 2.0, dy = ext.origin.y + (ch - h) / 2.0;
-                uint64_t rw = (uint64_t)llround(w) & ~(uint64_t)1, rh = (uint64_t)llround(h) & ~(uint64_t)1;
-                if (rw > 1 && rh > 1) {
-                    CIImage *moved = [(__bridge CIImage *)image imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx, -dy)];
-                    if (moved) return origRender(destination, (__bridge void *)moved, rw, rh);
-                }
+                CGRect crop = CGRectMake(ext.origin.x + (cw - w) / 2.0, ext.origin.y + (ch - h) / 2.0, w, h);
+                CIImage *cropped = [(__bridge CIImage *)image imageByCroppingToRect:crop];
+                if (cropped) return origRender(destination, (__bridge void *)cropped, dw, dh);
             }
         }
     }
