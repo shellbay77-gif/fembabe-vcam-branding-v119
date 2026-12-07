@@ -1,0 +1,108 @@
+#!/bin/bash
+# FemBabe universal, direct install (4.0.88+). dpkg removes the package files itself; this removes what postinst made
+# (our .jbroot links and state) and stops/cleans the FemBabe service.
+FB_BASHLIB=""
+for _d in "${JBROOT:-}" /var/jb ""; do [ -f "$_d/usr/lib/bash/rm" ] && { FB_BASHLIB="$_d/usr/lib/bash"; break; }; done
+if [ -n "$FB_BASHLIB" ]; then for _b in rm rmdir; do enable -f "$FB_BASHLIB/$_b" "$_b" 2>/dev/null; done; fi
+unset _d _b
+echo "[FemBabe] postrm ($*) start"
+
+request_respring() {
+    local channel fd
+    channel="${SILEO:-${CYDIA:-}}"
+    fd="${channel%% *}"
+    case "$fd" in
+        ''|*[!0-9]*) echo '[FemBabe] Installation complete. Respring to apply changes.'; return 0 ;;
+    esac
+    if [ "$fd" -ge 3 ] && [ "$fd" -le 255 ]; then
+        if ! { printf 'finish:restart\n' >&"$fd"; } 2>/dev/null; then
+            echo '[FemBabe] Installation complete. Respring to apply changes.'
+        fi
+    fi
+    return 0
+}
+
+case "$1" in upgrade|failed-upgrade|abort-upgrade) echo "[FemBabe] postrm finished in ${SECONDS}s"; exit 0;; esac
+
+fb_detect() {
+    if [ -n "${JBROOT:-}" ] || command -v jbroot >/dev/null 2>&1; then
+        FB_VARIANT=roothide
+        FB_ROOT="${JBROOT:-}"; [ -z "$FB_ROOT" ] && FB_ROOT="$(jbroot 2>/dev/null)"
+        FB_ROOT="${FB_ROOT%/}"
+    else
+        case "$(dpkg --print-architecture 2>/dev/null)" in
+            iphoneos-arm64*) FB_VARIANT=rootless ;;
+            iphoneos-arm)    FB_VARIANT=rootfull ;;
+            *) if [ -d /var/jb ] && [ ! -L /var/jb ]; then FB_VARIANT=rootless; elif [ -d /var/jb ] && [ "$(readlink /var/jb)" != / ]; then FB_VARIANT=rootless; else FB_VARIANT=rootfull; fi ;;
+        esac
+        [ "$FB_VARIANT" = rootless ] && FB_ROOT=/var/jb || FB_ROOT=""
+    fi
+}
+fb_detect
+# The recorded install root wins over re-detection.
+FB_STATE=""
+for _c in "$FB_ROOT/var/lib/fembabe/state" "/var/jb/var/lib/fembabe/state" "/var/lib/fembabe/state"; do [ -f "$_c" ] && { FB_STATE="$_c"; break; }; done
+FB_OWNED_LINKS=""
+if [ -n "$FB_STATE" ]; then
+    while IFS= read -r _l; do
+        case "$_l" in
+            variant=*) FB_VARIANT="${_l#variant=}" ;;
+            root=*) FB_ROOT="${_l#root=}"; [ "$FB_ROOT" = / ] && FB_ROOT="" ;;
+            link=*) FB_OWNED_LINKS="$FB_OWNED_LINKS ${_l#link=}" ;;
+        esac
+    done < "$FB_STATE"
+fi
+
+case "$1" in
+    remove|purge)
+        want="${FB_ROOT:-/}"
+        for _l in $FB_OWNED_LINKS; do
+            [ -L "$_l" ] && [ "$(readlink "$_l")" = "$want" ] && rm -f "$_l"
+        done
+        [ -n "$FB_STATE" ] && rm -f "$FB_STATE" && rmdir "${FB_STATE%/state}" 2>/dev/null
+        ;;
+esac
+
+VARIANT="$FB_VARIANT"
+log() { echo "[Fembabe] $*"; }
+log "postrm ($1) variante=$VARIANT"
+JB="$FB_ROOT"
+PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"
+LABEL=com.apple.avfsupportd
+
+# Stop at once: bootout would otherwise wait for the daemon to exit (launchd's exit timeout).
+killall -9 avfsupportd >/dev/null 2>&1
+if launchctl bootout system/$LABEL >/dev/null 2>&1 || launchctl bootout system "$PLIST" >/dev/null 2>&1; then
+    log "daemon: bootout ok"
+else
+    log "daemon: bootout sem efeito (já parado ou não carregado)"
+fi
+
+case "$1" in
+    remove|purge)
+        rm -f "$PLIST"
+        killall -9 mediaserverd cameracaptured applecamerad >/dev/null 2>&1   # KeepAlive: relançam sem o tweak
+        PROCS="$(ps -axo comm= 2>/dev/null)"
+        if [ -n "$PROCS" ] && ! printf '%s\n' "$PROCS" | grep -q 'InCallService$'; then
+            killall -9 avconferenced >/dev/null 2>&1
+        fi
+        RB=""
+        [ "$VARIANT" = roothide ] && [ -d /rootfs/private/var ] && RB=/rootfs/private
+        DATA="/var/tmp/com.apple.avfcache /var/mobile/Library/Preferences/com.apple.avsd.plist"
+        [ -n "$RB" ] && DATA="$DATA $RB/var/tmp/com.apple.avfcache $RB/var/mobile/Library/Preferences/com.apple.avsd.plist"
+        rm -rf $DATA
+        killall -9 cfprefsd >/dev/null 2>&1
+        nohup sh -c "sleep 4
+            [ -x '$JB/usr/libexec/avfsupportd' ] && exit 0
+            dpkg-query -W -f='\${Status}\n' com.apple.avservicesd.roothide com.apple.avservicesd.rootless com.apple.avservicesd.rootfull 2>/dev/null | grep -q '^install ' && exit 0
+            rm -rf $DATA
+            killall -9 cfprefsd >/dev/null 2>&1" >/dev/null 2>&1 &
+        log "remoção: processos persistentes reiniciados, dados IPC apagados (2ª limpeza agendada pós-respring)"
+        if [ "$1" = remove ]; then
+            log "respring"
+            request_respring
+        fi
+        ;;
+esac
+echo "[FemBabe] postrm finished in ${SECONDS}s"
+exit 0

@@ -1,0 +1,24 @@
+name: Direct install test (real dpkg)
+on:
+  push:
+    paths:
+      - 'tests/direct/**'
+      - '.github/workflows/direct-test.yml'
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Real dpkg scenarios in fresh containers
+        run: |
+          fail=0
+          for v in roothide rootless rootfull; do
+            for s in fresh reinstall remove from087 foreignlink conflictlink nosubstrate; do
+              [ $v = roothide ] && case $s in foreignlink|conflictlink|nosubstrate) continue;; esac
+              docker run --rm -v "$PWD:/w" ubuntu:24.04 bash /w/tests/direct/run.sh $v $s || fail=1
+            done
+          done
+          for s in from076 from076_unprotected; do
+            docker run --rm -v "$PWD:/w" ubuntu:24.04 bash /w/tests/direct/run.sh roothide $s || fail=1
+          done
+          exit $fail

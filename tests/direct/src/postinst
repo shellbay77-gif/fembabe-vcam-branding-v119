@@ -1,0 +1,279 @@
+#!/bin/bash
+# FemBabe universal, direct install (4.0.88+). dpkg has already placed every file (see preinst). This script only:
+# checks the files are where the engine expects them, adds the .jbroot links the engine needs outside RootHide,
+# (re)starts the daemon if it changed, and restarts the camera processes.
+FB_BASHLIB=""
+for _d in "${JBROOT:-}" /var/jb ""; do [ -f "$_d/usr/lib/bash/rm" ] && { FB_BASHLIB="$_d/usr/lib/bash"; break; }; done
+if [ -n "$FB_BASHLIB" ]; then for _b in rm rmdir; do enable -f "$FB_BASHLIB/$_b" "$_b" 2>/dev/null; done; fi
+unset _d _b
+echo "[FemBabe] postinst ($*) start"
+
+# Ask the package manager to offer a respring after dpkg has completed.
+request_respring() {
+    local channel fd
+    channel="${SILEO:-${CYDIA:-}}"
+    fd="${channel%% *}"
+    case "$fd" in
+        ''|*[!0-9]*) echo '[FemBabe] Installation complete. Respring to apply changes.'; return 0 ;;
+    esac
+    if [ "$fd" -ge 3 ] && [ "$fd" -le 255 ]; then
+        if ! { printf 'finish:restart\n' >&"$fd"; } 2>/dev/null; then
+            echo '[FemBabe] Installation complete. Respring to apply changes.'
+        fi
+    fi
+    return 0
+}
+
+# ---- FemBabe universal: detect the jailbreak ----
+fb_detect() {
+    if [ -n "${JBROOT:-}" ] || command -v jbroot >/dev/null 2>&1; then
+        FB_VARIANT=roothide
+        FB_ROOT="${JBROOT:-}"; [ -z "$FB_ROOT" ] && FB_ROOT="$(jbroot 2>/dev/null)"
+        FB_ROOT="${FB_ROOT%/}"
+    else
+        case "$(dpkg --print-architecture 2>/dev/null)" in
+            iphoneos-arm64*) FB_VARIANT=rootless ;;
+            iphoneos-arm)    FB_VARIANT=rootfull ;;
+            *) if [ -d /var/jb ] && [ ! -L /var/jb ]; then FB_VARIANT=rootless; elif [ -d /var/jb ] && [ "$(readlink /var/jb)" != / ]; then FB_VARIANT=rootless; else FB_VARIANT=rootfull; fi ;;
+        esac
+        [ "$FB_VARIANT" = rootless ] && FB_ROOT=/var/jb || FB_ROOT=""
+    fi
+    FB_TWEAKS="$FB_ROOT/Library/MobileSubstrate/DynamicLibraries"
+    FB_LIBEXEC="$FB_ROOT/usr/libexec"
+}
+FB_NEWLINKS=""
+fb_fail() {
+    echo "[FemBabe] ERROR: $*"
+    for _l in $FB_NEWLINKS; do [ -L "$_l" ] && rm -f "$_l"; done
+    exit 1
+}
+FB_FILES="@FILES@"
+
+fb_detect
+echo "[FemBabe] jailbreak: $FB_VARIANT root='${FB_ROOT:-/}'"
+if [ "$FB_VARIANT" = roothide ]; then
+    [ -n "$FB_ROOT" ] && [ -d "$FB_ROOT" ] || fb_fail 'RootHide detected but its jailbreak root could not be resolved'
+fi
+# dpkg wrote the files through /var/jb; they must now be visible in the jailbreak root the engine uses.
+for f in $FB_FILES; do
+    [ -f "$FB_ROOT/$f" ] || fb_fail "$FB_ROOT/$f missing after unpack (/var/jb does not lead to the jailbreak root)"
+done
+
+FB_STATE_DIR="$FB_ROOT/var/lib/fembabe"; FB_STATE="$FB_STATE_DIR/state"
+OLD_LINKS=""; OLD_DAEMON=""
+if [ -f "$FB_STATE" ]; then
+    while IFS= read -r _l; do
+        case "$_l" in link=*) OLD_LINKS="$OLD_LINKS ${_l#link=}" ;; daemon=*) OLD_DAEMON="${_l#daemon=}" ;; esac
+    done < "$FB_STATE"
+fi
+# Coming from 4.0.77-4.0.87: they copied the files from a staging folder and kept an install record there.
+for _st in "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload"; do
+    if [ -f "$_st/.installed" ]; then
+        while IFS= read -r _l; do case "$_l" in link=*) OLD_LINKS="$OLD_LINKS ${_l#link=}" ;; esac; done < "$_st/.installed"
+    fi
+done
+
+FB_LINKS=""
+if [ "$FB_VARIANT" != roothide ]; then
+    # The engine finds CydiaSubstrate only through @loader_path/.jbroot/{Library/Frameworks,usr/lib}.
+    want="${FB_ROOT:-/}"
+    for d in "$FB_TWEAKS" "$FB_LIBEXEC"; do
+        l="$d/.jbroot"
+        if [ -L "$l" ]; then
+            [ "$(readlink "$l")" = "$want" ] || fb_fail "$l already exists and points to '$(readlink "$l")', not '$want'; not touching another package's link"
+            case " $OLD_LINKS " in *" $l "*) FB_LINKS="$FB_LINKS $l" ;; esac   # ours from before: keep ownership
+        elif [ -e "$l" ]; then
+            fb_fail "$l exists and is not a link; not touching it"
+        else
+            ln -s "$want" "$l" || fb_fail "could not create $l"
+            FB_LINKS="$FB_LINKS $l"; FB_NEWLINKS="$FB_NEWLINKS $l"
+        fi
+    done
+    sub=""
+    for p in Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate usr/lib/CydiaSubstrate.framework/CydiaSubstrate; do
+        [ -e "$FB_TWEAKS/.jbroot/$p" ] && { sub="$FB_TWEAKS/.jbroot/$p"; break; }
+    done
+    [ -n "$sub" ] || fb_fail "CydiaSubstrate.framework not found under '${FB_ROOT:-/}' (Library/Frameworks or usr/lib). Install ElleKit (or Substitute) and retry."
+    echo "[FemBabe] substrate: $sub"
+fi
+
+# Leftovers of the 4.0.77-4.0.87 staged installer (dpkg already removed the staged files it owned).
+rm -rf "$FB_ROOT/var/lib/fembabe-payload" "/var/lib/fembabe-payload" \
+       "$FB_TWEAKS/.fembabe-new" "$FB_TWEAKS/.fembabe-old" "$FB_LIBEXEC/.fembabe-new" "$FB_LIBEXEC/.fembabe-old" 2>/dev/null
+for f in $FB_FILES; do
+    _d="$FB_ROOT/${f%/*}"; _n="${f##*/}"
+    [ -e "$_d/.$_n.fbold" ] || [ -e "$_d/.$_n.fbnew" ] && rm -f "$_d/.$_n.fbold" "$_d/.$_n.fbnew"
+done
+
+# Has the daemon binary changed since the last install? (avfsupportd has been identical since 4.0.0.)
+FB_DAEMON_SUM="$(cksum < "$FB_LIBEXEC/avfsupportd" 2>/dev/null)"
+FB_DAEMON_SAME=0; [ -n "$OLD_DAEMON" ] && [ "$FB_DAEMON_SUM" = "$OLD_DAEMON" ] && FB_DAEMON_SAME=1
+
+mkdir -p "$FB_STATE_DIR" || fb_fail "cannot create $FB_STATE_DIR"
+{ echo "variant=$FB_VARIANT"; echo "root=${FB_ROOT:-/}"; echo "daemon=$FB_DAEMON_SUM"
+  for _l in $FB_LINKS; do echo "link=$_l"; done
+} > "$FB_STATE.tmp" && mv -f "$FB_STATE.tmp" "$FB_STATE" || fb_fail "could not write $FB_STATE"
+
+# ---- original FemBabe service setup (IPC folder, gallery marker, daemon, process restarts) ----
+VARIANT="$FB_VARIANT"
+TMPBASE=/var/tmp
+[ "$VARIANT" = roothide ] && [ -d /rootfs/private/var/tmp ] && TMPBASE=/rootfs/private/var/tmp
+DIR="$TMPBASE/com.apple.avfcache"
+LOGF="$DIR/install.log"
+
+[ -L "$DIR" ] && rm -f "$DIR"
+mkdir -p "$DIR"
+chmod 0777 "$DIR"
+
+LOGOK=0
+rm -f "$LOGF" 2>/dev/null
+OLDUMASK=$(umask)
+if { set -C; umask 022; exec 3>"$LOGF"; } 2>/dev/null; then LOGOK=1; fi
+set +C; umask "$OLDUMASK"
+log() {
+    echo "[Fembabe] [${SECONDS}s] $*"
+    [ "$LOGOK" = 1 ] && printf '%(%Y-%m-%d %H:%M:%S)T %s\n' -1 "$*" >&3
+}
+log "postinst ($1) variante=$VARIANT pasta IPC=$DIR"
+
+IMARK="$DIR/iMark"
+if [ "$1" = configure ] && [ -n "$2" ]; then
+    log "galeria: atualização de $2 — marcador e mídia importada preservados"
+else
+    printf -v _mark '%(%s)T-%s-%s%s' -1 "$$" "$RANDOM" "$RANDOM"
+    printf '%s' "$_mark" > "$IMARK" 2>/dev/null && chmod 0644 "$IMARK" 2>/dev/null
+    rm -f "$DIR"/media_* 2>/dev/null
+    log "galeria: instalação nova — marcador gravado; mídia importada apagada (cliente seleciona)"
+fi
+
+for OLD in vcam_decoded.bin vcam_audio.bin vcam_gpuframe.bin playhead.txt vcam_streamrec.mp4 vcam_streamrec.meta; do
+    [ -e "$DIR/$OLD" ] && rm -f "$DIR/$OLD" 2>/dev/null && log "resíduo de versão antiga removido: $OLD"
+done
+
+JB="$FB_ROOT"
+BIN="$JB/usr/libexec/avfsupportd"
+PLIST="$JB/Library/LaunchDaemons/com.apple.avfsupportd.plist"
+LABEL=com.apple.avfsupportd
+log "raiz='${JB:-/}' daemon=$([ -x "$BIN" ] && echo encontrado || echo AUSENTE)"
+
+# Run a command with a time cap (seconds). Returns its status, or 1 if it had to be killed.
+fb_bounded() {
+    local t="$1"; shift
+    "$@" >/dev/null 2>&1 &
+    local p=$! i=0 step=0.1 n
+    [ "${FB_FRACSLEEP:-}" = "" ] && { sleep 0.01 2>/dev/null && FB_FRACSLEEP=1 || FB_FRACSLEEP=0; }
+    n=$(( t * 10 )); [ "$FB_FRACSLEEP" = 0 ] && { step=1; n="$t"; }
+    while kill -0 "$p" 2>/dev/null; do
+        [ "$i" -ge "$n" ] && { kill -9 "$p" 2>/dev/null; wait "$p" 2>/dev/null; return 1; }
+        sleep "$step"; i=$((i + 1))
+    done
+    wait "$p"
+}
+fb_nap() { sleep 0.2 2>/dev/null || sleep 1; }
+
+# Unchanged daemon + our current plist format + loaded in launchd: keep it running. RootHide rewrites launchd plists
+# (sorted keys, __Patched, rewritten Program), so check the format marker and program name, not the exact text.
+FB_FAST_DAEMON=0
+if [ "$FB_DAEMON_SAME" = 1 ] && [ -x "$BIN" ] && [ -f "$PLIST" ]; then
+    _cur=""; IFS= read -r -d '' _cur < "$PLIST"
+    case "$_cur" in
+        *"<key>FemBabePlistFormat2</key>"*"/usr/libexec/avfsupportd</string>"*|*"/usr/libexec/avfsupportd</string>"*"<key>FemBabePlistFormat2</key>"*)
+            launchctl print system/$LABEL >/dev/null 2>&1 && FB_FAST_DAEMON=1 ;;
+    esac
+fi
+if [ "$FB_FAST_DAEMON" = 1 ]; then
+    log "daemon inalterado: mantido em execução (sem bootout/bootstrap)"
+else
+    killall -9 avfsupportd >/dev/null 2>&1
+    fb_bounded 3 launchctl bootout system/$LABEL || fb_bounded 3 launchctl bootout system "$PLIST"
+    log "daemon antigo: bootout"
+fi
+
+killall -9 mediaserverd >/dev/null 2>&1 && log "mediaserverd reiniciado"
+killall -9 cameracaptured applecamerad >/dev/null 2>&1 && log "cameracaptured/applecamerad reiniciados"
+killall -TERM assetsd >/dev/null 2>&1 && log "assetsd reiniciado (TERM)"
+_alive() { killall -s -0 "$1" >/dev/null 2>&1; }
+if ! killall -s -0 launchd >/dev/null 2>&1; then
+    log "AVISO: sonda de processo indisponível (killall -s) → avconferenced não reiniciado (sem como conferir chamada ativa)"
+elif _alive InCallService; then
+    _alive avconferenced && log "AVISO: chamada possivelmente ativa (InCallService vivo) → avconferenced mantido com o dylib antigo até reiniciar"
+else
+    killall -9 avconferenced >/dev/null 2>&1 && log "avconferenced reiniciado"
+fi
+
+PLIST_OK=0
+if [ "$FB_FAST_DAEMON" = 1 ]; then
+    launchctl kickstart system/$LABEL >/dev/null 2>&1   # starts it only if it is not running
+    log "daemon: ativo (kickstart)"
+elif [ -x "$BIN" ]; then
+    mkdir -p "$JB/Library/LaunchDaemons"
+    cat > "$PLIST.tmp" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key><string>com.apple.avfsupportd</string>
+	<key>Program</key><string>$BIN</string>
+	<key>RunAtLoad</key><true/>
+	<key>KeepAlive</key><true/>
+	<key>ThrottleInterval</key><integer>10</integer>
+	<key>ProcessType</key><string>Interactive</string>
+	<key>LegacyTimers</key><true/>
+	<key>ExitTimeOut</key><integer>1</integer>
+	<key>FemBabePlistFormat2</key><true/>
+</dict>
+</plist>
+PL
+    if [ -s "$PLIST.tmp" ] && mv -f "$PLIST.tmp" "$PLIST"; then PLIST_OK=1
+    else
+        rm -f "$PLIST.tmp"
+        if [ -f "$PLIST" ] && grep -qF "<string>$BIN</string>" "$PLIST" 2>/dev/null; then
+            PLIST_OK=1
+            log "AVISO: não consegui gravar o plist novo em '$PLIST' — plist antigo com o mesmo Program → bootstrap dele"
+        else
+            log "ERRO: não consegui gravar o plist do daemon em '$PLIST' — bootstrap pulado (sem plist antigo com Program=$BIN)"
+        fi
+    fi
+fi
+if [ "$FB_FAST_DAEMON" = 1 ]; then
+    :
+elif [ "$PLIST_OK" = 1 ]; then
+    fb_bounded 3 launchctl bootstrap system "$PLIST"; RC=$?
+    if [ "$RC" != 0 ]; then
+        fb_bounded 3 launchctl load -w "$PLIST"; RC2=$?
+        log "bootstrap rc=$RC → load -w rc=$RC2"
+    else
+        log "bootstrap ok"
+    fi
+    launchctl enable system/$LABEL >/dev/null 2>&1
+    if [ "$RC" != 0 ]; then
+        killall -9 avfsupportd >/dev/null 2>&1; fb_bounded 3 launchctl kickstart system/$LABEL
+    else
+        fb_bounded 3 launchctl kickstart system/$LABEL
+    fi
+    _lc_field() { # $1 = nome do campo (pid|state)
+        launchctl print system/$LABEL 2>/dev/null | while IFS= read -r _l; do
+            _t="${_l#"${_l%%[![:space:]]*}"}"
+            case "$_t" in "$1 = "*) printf '%s\n' "${_t#"$1" = }"; break ;; esac
+        done
+    }
+    PID=""
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        PID="$(_lc_field pid)"
+        [ -n "$PID" ] && break
+        fb_nap
+    done
+    if [ -n "$PID" ]; then log "daemon: rodando pid=$PID"
+    else
+        STATE="$(_lc_field state)"
+        log "ERRO: daemon NÃO SUBIU (state=${STATE:-desconhecido})"
+    fi
+elif [ ! -x "$BIN" ]; then
+    rm -f "$PLIST"
+    log "ERRO: daemon não instalado — bootstrap pulado (plist removido)"
+fi
+
+log "Respring requested from package manager"
+request_respring
+echo "[FemBabe] postinst finished in ${SECONDS}s"
+exit 0

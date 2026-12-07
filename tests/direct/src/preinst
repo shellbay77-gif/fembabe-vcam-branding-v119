@@ -1,0 +1,33 @@
+#!/bin/bash
+# FemBabe universal, direct install (4.0.88+). dpkg itself places every file under /var/jb/...:
+#   rootless (Dopamine, palera1n): /var/jb is the jailbreak root
+#   RootHide:                      <jbroot>/var/jb -> /  (RootHide's own rootless-compat link back to its root)
+#   rootful (palera1n):            no /var/jb by default -> created here as /var/jb -> /
+case "$1" in
+    install|upgrade)
+        if [ -z "${JBROOT:-}" ] && ! command -v jbroot >/dev/null 2>&1 && [ ! -e /var/jb ] && [ ! -L /var/jb ]; then
+            case "$(dpkg --print-architecture 2>/dev/null)" in
+                iphoneos-arm)
+                    ln -s / /var/jb || { echo "[FemBabe] ERROR: could not create /var/jb -> / on this rootful jailbreak"; exit 1; }
+                    echo "[FemBabe] rootful jailbreak: created /var/jb -> /" ;;
+                *)
+                    echo "[FemBabe] ERROR: /var/jb not found and this is not a rootful jailbreak; unsupported layout"; exit 1 ;;
+            esac
+        fi
+        # Versions up to 4.0.76 owned these same files under paths without /var/jb (/Library/..., /usr/libexec/...).
+        # Where /var/jb leads to the same root, dpkg would treat those old paths as obsolete after unpacking and
+        # delete the freshly installed files. Drop them from the old file list first (the files themselves stay).
+        if [ "$1" = upgrade ] && [ -n "${2:-}" ] && dpkg --compare-versions "$2" lt 4.0.77 2>/dev/null; then
+            for a in "${DPKG_ADMINDIR:-}" /var/lib/dpkg /var/jb/var/lib/dpkg; do
+                L="$a/info/com.apple.avservicesd.roothide.list"
+                if [ -n "$a" ] && [ -f "$L" ]; then
+                    grep -v -E '^/(Library/MobileSubstrate/DynamicLibraries(/.*)?|Library/MobileSubstrate|usr/libexec/avfsupportd)$' "$L" > "$L.fembabe" \
+                        && mv -f "$L.fembabe" "$L" || { echo "[FemBabe] ERROR: could not update $L"; exit 1; }
+                    echo "[FemBabe] upgrade from $2: old file list adjusted"
+                    break
+                fi
+            done
+        fi
+        ;;
+esac
+exit 0
