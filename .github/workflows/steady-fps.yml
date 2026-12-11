@@ -24,7 +24,18 @@ jobs:
           lipo -info FemBabeSteadyFPS.dylib
           otool -L FemBabeSteadyFPS.dylib
           nm -u FemBabeSteadyFPS.dylib
+      - name: Compile signed loader (all apps; must not link AVFoundation)
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -Wall -Wextra -Werror -dynamiclib \
+            -install_name @rpath/FemBabeSteadyLoader.dylib -framework CoreFoundation \
+            steady-fps/FemBabeSteadyLoader.c -o FemBabeSteadyLoader.dylib
+          ldid -S FemBabeSteadyLoader.dylib
+          lipo -info FemBabeSteadyLoader.dylib
+          otool -L FemBabeSteadyLoader.dylib
+          if otool -L FemBabeSteadyLoader.dylib | grep -E "AVFoundation|AVFCapture|CoreMedia|UIKit"; then echo "loader must not link camera/UI frameworks"; exit 1; fi
       - uses: actions/upload-artifact@v4
         with:
           name: steady-fps-arm64e
-          path: FemBabeSteadyFPS.dylib
+          path: |
+            FemBabeSteadyFPS.dylib
+            FemBabeSteadyLoader.dylib
