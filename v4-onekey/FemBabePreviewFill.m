@@ -1,6 +1,7 @@
 // SOURCE CANDIDATE ONLY: requires an Apple arm64/arm64e link and device testing.
 // A separate preview hook; existing CamFix/shutter source is not modified.
 #import <CoreImage/CoreImage.h>
+#import <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <ptrauth.h>
@@ -86,6 +87,31 @@ static void imageAdded(const struct mach_header *header, intptr_t slide) {
     hook((void *)(base+PREVIEW_FN),(void *)previewFill,(void **)&originalPreview);
 }
 
+// ---- GPU compositing for VCCamGraph (4.0.96 test) ----
+// VCCamGraph creates its two Core Image contexts (live preview compositor and render step) with
+// kCIContextUseSoftwareRenderer = YES, so every injected frame is composited on the CPU. In Photo mode the camera's
+// buffer is 12 MP (4032x3024) and the CPU only manages ~20 of the 30 frames a second; Video mode (~2 MP) keeps up.
+// Here only contexts created by VCCamGraph get that one option turned off. Every other option is kept exactly
+// (null working/output colour spaces = no colour conversion, no cached intermediates), so the pixel math is the same.
+static IMP originalContextWithOptions;
+static id contextWithOptionsHook(id self, SEL _cmd, NSDictionary *options) {
+    Dl_info caller;
+    void *ret = ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address);
+    if ([options isKindOfClass:NSDictionary.class] && [options[kCIContextUseSoftwareRenderer] boolValue] &&
+        dladdr(ret, &caller) && caller.dli_fname && strstr(caller.dli_fname, "/VCCamGraph.dylib")) {
+        NSMutableDictionary *gpu = [options mutableCopy];
+        gpu[kCIContextUseSoftwareRenderer] = @NO;
+        options = gpu;
+    }
+    return ((id (*)(id, SEL, NSDictionary *))originalContextWithOptions)(self, _cmd, options);
+}
+static void installGPUContexts(void) {
+    Method m = class_getClassMethod(CIContext.class, @selector(contextWithOptions:));
+    if (!m) return;
+    originalContextWithOptions = method_setImplementation(m, (IMP)contextWithOptionsHook);
+}
+
 __attribute__((constructor)) static void start(void) {
+    installGPUContexts();
     _dyld_register_func_for_add_image(imageAdded);
 }
