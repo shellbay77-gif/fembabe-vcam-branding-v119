@@ -58,6 +58,8 @@ ellekit_intact() {
 }
 TW="${R}/Library/MobileSubstrate/DynamicLibraries"; LE="${R}/usr/libexec"
 inst() { dpkg -i --force-depends --force-architecture "$1" > /tmp/out.log 2>&1; local rc=$?; return $rc; }
+FILES_OLD="${FILES% Library/MobileSubstrate/DynamicLibraries/FemBabePreviewFill.dylib Library/MobileSubstrate/DynamicLibraries/FemBabePreviewFill.plist}"
+allfiles_old() { local f; for f in $FILES_OLD; do [ -f "$R/$f" ] || { echo "    missing $R/$f"; return 1; }; done; }
 allfiles() { local f; for f in $FILES; do [ -f "$R/$f" ] || { echo "    missing $R/$f"; return 1; }; done; }
 nofiles() { local f; for f in $FILES; do [ -e "$R/$f" ] && { echo "    left $R/$f"; return 1; }; done; return 0; }
 samebytes() { # compare installed files with the deb's payload
@@ -96,7 +98,7 @@ remove)
   inst $NEW && allfiles && links_ok && ok "install again after removal works" || bad "reinstall after remove"
   ;;
 from087)
-  inst $D/fembabe_4.0.87_universal.deb; echo "    (4.0.87 install rc=$?)"; allfiles && ok "4.0.87 installed (staged layout)" || bad "4.0.87 setup"
+  inst $D/fembabe_4.0.87_universal.deb; echo "    (4.0.87 install rc=$?)"; allfiles_old && ok "4.0.87 installed (staged layout)" || bad "4.0.87 setup"
   inst $NEW && ok "upgrade 4.0.87 -> 4.0.88 exit 0" || { bad "upgrade failed"; cat /tmp/out.log; }
   allfiles && ok "all files present after upgrade" || bad "files missing after upgrade"
   samebytes && ok "bytes == 4.0.88 payload" || bad "bytes"
@@ -106,7 +108,7 @@ from087)
   dpkg -r com.apple.avservicesd.roothide > /tmp/out.log 2>&1; nofiles && [ ! -L "$TW/.jbroot" ] && ok "then remove: files + links gone" || bad "remove after upgrade"
   ;;
 from076)   # roothide only: 4.0.76 owned /Library/... ; 4.0.88 owns /var/jb/Library/... (same files via /var/jb -> /)
-  inst $D/fembabe_roothide_4.0.76_debug_iphoneos-arm64e.deb; echo "    (4.0.76 install rc=$?)"; allfiles && ok "4.0.76 installed" || bad "4.0.76 setup"
+  inst $D/fembabe_roothide_4.0.76_debug_iphoneos-arm64e.deb; echo "    (4.0.76 install rc=$?)"; allfiles_old && ok "4.0.76 installed" || bad "4.0.76 setup"
   inst $NEW && ok "upgrade 4.0.76 -> 4.0.88 exit 0" || { bad "upgrade failed"; cat /tmp/out.log; }
   allfiles && ok "all files survive the upgrade (no alias deletion)" || bad "FILES DELETED by alias"
   samebytes && ok "bytes == 4.0.88 payload" || bad "bytes"
