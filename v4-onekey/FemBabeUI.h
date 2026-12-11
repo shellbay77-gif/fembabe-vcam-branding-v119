@@ -3,6 +3,9 @@
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
+#include <sys/sysctl.h>
+#include <stdatomic.h>
+#include <time.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 static IMP original,originalLogin;
@@ -1176,6 +1179,42 @@ static void installShutterRotationFix(const void *avsBase){
  origSetCurrentRotation=method_setImplementation(set,(IMP)setCurrentRotationHook);
  hookFunction((void *)target,(void *)servePhotoHook,(void **)&origServePhoto);
 }
+// Low-memory decode gate. AVServicesd's decode entry asks a cached "is memory low?" helper for every frame
+// (AVServicesd+0x27c24 arm64e / +0x27370 arm64; its only caller is that decode entry). The helper answers yes
+// when kern.memorystatus_level < 13, and the decode entry then drops every frame and tears the decoder down
+// until the level is back at 13. On a 4 GB iPhone with apps open the level routinely sits at 10-16
+// ("warning", ~500 MB still available), so the stream froze at random and was slow to come back.
+// The guard is kept, but only for genuinely critical memory: below FB_DECODE_LOW_LEVEL instead of 13.
+// Same 250 ms caching as the original so the per-frame cost is unchanged.
+#define FB_DECODE_LOW_LEVEL 6
+#if __arm64e__
+#define AVS_MEMORY_GATE 0x27c24
+static const uint8_t memoryGatePrologue[16]={0x7f,0x23,0x03,0xd5,0xff,0xc3,0x00,0xd1,0xf4,0x4f,0x01,0xa9,0xfd,0x7b,0x02,0xa9};
+#else
+#define AVS_MEMORY_GATE 0x27370
+static const uint8_t memoryGatePrologue[16]={0xff,0xc3,0x00,0xd1,0xf4,0x4f,0x01,0xa9,0xfd,0x7b,0x02,0xa9,0xfd,0x83,0x00,0x91};
+#endif
+static _Atomic uint64_t memoryGateCheckedAt;
+static _Atomic int memoryGateLow;
+static BOOL (*origMemoryGate)(void);
+static BOOL memoryGateHook(void){
+ uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW),last=atomic_load(&memoryGateCheckedAt);
+ if(last&&now-last<250000000ull)return atomic_load(&memoryGateLow)!=0;
+ int level=100;size_t size=sizeof level;
+ if(sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)!=0)return origMemoryGate?origMemoryGate():NO;
+ int low=level<FB_DECODE_LOW_LEVEL;
+ atomic_store(&memoryGateLow,low);atomic_store(&memoryGateCheckedAt,now);
+ return low?YES:NO;
+}
+static void installMemoryGateTuning(const void *avsBase){
+ static BOOL done;if(done||!avsBase)return;
+ const uint8_t *target=(const uint8_t *)avsBase+AVS_MEMORY_GATE;
+ if(memcmp(target,memoryGatePrologue,sizeof memoryGatePrologue)!=0)return;   // only this exact AVServicesd build
+ void (*hookFunction)(void *,void *,void **)=(void(*)(void *,void *,void **))dlsym(RTLD_DEFAULT,"MSHookFunction");
+ if(!hookFunction)return;
+ done=YES;
+ hookFunction((void *)target,(void *)memoryGateHook,(void **)&origMemoryGate);
+}
 static void install(unsigned attempt){
  installFloatingFirstFrame();
  Class c=NSClassFromString(@"AVSPresentationController");
@@ -1224,6 +1263,7 @@ static void install(unsigned attempt){
    Method avsMethod=localData?class_getInstanceMethod(localData,sel_registerName("_avs_dat_picker")):NULL;
    Dl_info avsInfo;if(avsMethod&&!avsImageBase&&dladdr((const void*)method_getImplementation(avsMethod),&avsInfo))avsImageBase=avsInfo.dli_fbase;
    installShutterRotationFix(avsImageBase);
+   installMemoryGateTuning(avsImageBase);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);

@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
+#include <os/log.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
@@ -22,9 +23,18 @@
 static char gSteadyPath[PATH_MAX];
 static atomic_int gRequested;
 
+// Loaded / retrying / gave up. A failed dlopen is retried a few times (0.5 s apart) and logged once.
+static atomic_int gAttempts;
 static void loadSteady(void *unused) {
     (void)unused;
-    dlopen(gSteadyPath, RTLD_NOW);
+    if (dlopen(gSteadyPath, RTLD_NOW)) return;
+    int attempt = atomic_fetch_add(&gAttempts, 1) + 1;
+    if (attempt < 4) {
+        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                         dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), NULL, loadSteady);
+        return;
+    }
+    os_log_error(OS_LOG_DEFAULT, "FemBabeSteadyLoader: could not load %{public}s: %{public}s", gSteadyPath, dlerror());
 }
 
 static void imageAdded(const struct mach_header *header, intptr_t slide) {

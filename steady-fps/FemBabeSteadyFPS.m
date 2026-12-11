@@ -21,7 +21,7 @@
 static dispatch_queue_t gQueue;
 static dispatch_source_t gTimer;
 static NSHashTable *gSessions;      // weak AVCaptureSession refs
-static NSMapTable *gSaved;          // weak AVCaptureDevice -> NSValue(CMTime) original max frame duration
+static NSMapTable *gSaved;          // weak AVCaptureDevice -> @[NSValue(CMTime) original max frame duration, AVCaptureDeviceFormat]
 static int gToken = -1;
 static int gHaveLast;
 static uint64_t gLastState;
@@ -30,7 +30,7 @@ static uint64_t gLastChangeTick;
 static int gHaveChange;
 static BOOL gWasActive;
 static os_log_t gLog;
-static IMP gOrigStartRunning;
+static IMP gOrigStartRunning, gOrigCommitConfiguration, gOrigSetPreviewSession, gOrigInitPreviewSession;
 
 static BOOL FBInjectionActive(void) {
     if (gToken < 0 && notify_register_check("com.apple.avfcache.inj", &gToken) != NOTIFY_STATUS_OK) {
@@ -59,7 +59,7 @@ static BOOL FBFormatSupports30(AVCaptureDevice *device) {
 
 static void FBApply(AVCaptureDevice *device, BOOL active) {
     CMTime cap = CMTimeMake(1, 30);
-    NSValue *saved = [gSaved objectForKey:device];
+    NSArray *saved = [gSaved objectForKey:device];
     if (active) {
         CMTime current = device.activeVideoMaxFrameDuration;
         if (CMTIME_IS_VALID(current) && CMTimeCompare(current, cap) <= 0) return;   // already >= 30 fps
@@ -67,22 +67,26 @@ static void FBApply(AVCaptureDevice *device, BOOL active) {
         if (CMTimeCompare(device.activeVideoMinFrameDuration, cap) > 0) return;      // format cannot reach 30
         if (![device lockForConfiguration:NULL]) return;
         @try {
-            if (!saved) [gSaved setObject:[NSValue valueWithCMTime:current] forKey:device];
+            if (!saved) [gSaved setObject:@[[NSValue valueWithCMTime:current], device.activeFormat ?: (id)NSNull.null] forKey:device];
             device.activeVideoMaxFrameDuration = cap;
         } @catch (__unused NSException *exception) {
             [gSaved removeObjectForKey:device];
         }
         [device unlockForConfiguration];
     } else if (saved) {
-        CMTime original = saved.CMTimeValue;
-        [gSaved removeObjectForKey:device];
-        if (CMTimeCompare(device.activeVideoMaxFrameDuration, cap) != 0) return;    // app changed it since; leave it
-        if (![device lockForConfiguration:NULL]) return;
+        CMTime original = [saved[0] CMTimeValue];
+        // The app changed the value or the format since we saved it: the saved value is obsolete, leave the app's.
+        if (CMTimeCompare(device.activeVideoMaxFrameDuration, cap) != 0 || ![saved[1] isEqual:device.activeFormat]) {
+            [gSaved removeObjectForKey:device];
+            return;
+        }
+        if (![device lockForConfiguration:NULL]) return;   // keep the saved value; retried on the next tick
         @try {
             device.activeVideoMaxFrameDuration = CMTIME_IS_VALID(original) ? original : kCMTimeInvalid;
         } @catch (__unused NSException *exception) {
         }
         [device unlockForConfiguration];
+        [gSaved removeObjectForKey:device];
     }
 }
 
@@ -104,6 +108,8 @@ static void FBTick(void) {
         gWasActive = active;
     }
     if (!anyRunning) {
+        // No running session: put back what we changed (same rules as above) before forgetting it.
+        for (AVCaptureDevice *device in gSaved.keyEnumerator.allObjects) FBApply(device, NO);
         [gSaved removeAllObjects];
         dispatch_source_cancel(gTimer);
         gTimer = nil;
@@ -228,17 +234,37 @@ static void FBImageAdded(const struct mach_header *mh, intptr_t slide) {
     if (!gNightInstalled || !gCapsInstalled || !gCommandsInstalled || !gPrefsInstalled) FBInstallNightModeOff();
 }
 
+static void FBTrackSession(id session) {
+    if (!session) return;
+    __weak id weakSession = session;
+    dispatch_async(gQueue, ^{
+        id s = weakSession;
+        if (!s) return;
+        [gSessions addObject:s];
+        FBEnsureTimer();
+    });
+}
+// Apps reconfigure a session (zoom, flash, mode) and attach preview layers while it runs, so these also catch
+// sessions that were already running when this dylib was loaded (FemBabeSteadyLoader loads it on demand).
+static void FBCommitConfiguration(id self, SEL _cmd) {
+    ((void (*)(id, SEL))gOrigCommitConfiguration)(self, _cmd);
+    FBTrackSession(self);
+}
+static void FBSetPreviewSession(id self, SEL _cmd, id session) {
+    ((void (*)(id, SEL, id))gOrigSetPreviewSession)(self, _cmd, session);
+    FBTrackSession(session);
+}
+static id FBInitPreviewSession(id self, SEL _cmd, id session) {
+    id result = ((id (*)(id, SEL, id))gOrigInitPreviewSession)(self, _cmd, session);
+    FBTrackSession(session);
+    return result;
+}
+
 static void FBStartRunning(id self, SEL _cmd) {
     ((void (*)(id, SEL))gOrigStartRunning)(self, _cmd);
     if ([NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.camera"])
         dispatch_async(dispatch_get_main_queue(), ^{ FBInstallNightModeOff(); });
-    __weak id weakSession = self;
-    dispatch_async(gQueue, ^{
-        id session = weakSession;
-        if (!session) return;
-        [gSessions addObject:session];
-        FBEnsureTimer();
-    });
+    FBTrackSession(self);
 }
 
 __attribute__((constructor)) static void FBSteadyFPSInit(void) {
@@ -255,6 +281,17 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         gSaved = [NSMapTable weakToStrongObjectsMapTable];
         gLog = os_log_create("com.fembabe.steadyfps", "lock");
         gOrigStartRunning = method_setImplementation(method, (IMP)FBStartRunning);
+        // Only methods the class itself implements (never an inherited NSObject/CALayer method).
+        Method commit = class_getInstanceMethod(sessionClass, @selector(commitConfiguration));
+        if (commit && method_getImplementation(commit) != class_getMethodImplementation(class_getSuperclass(sessionClass), @selector(commitConfiguration)))
+            gOrigCommitConfiguration = method_setImplementation(commit, (IMP)FBCommitConfiguration);
+        Class previewClass = NSClassFromString(@"AVCaptureVideoPreviewLayer");
+        Method setSession = previewClass ? class_getInstanceMethod(previewClass, @selector(setSession:)) : NULL;
+        if (setSession && method_getImplementation(setSession) != class_getMethodImplementation(class_getSuperclass(previewClass), @selector(setSession:)))
+            gOrigSetPreviewSession = method_setImplementation(setSession, (IMP)FBSetPreviewSession);
+        Method initSession = previewClass ? class_getInstanceMethod(previewClass, @selector(initWithSession:)) : NULL;
+        if (initSession && method_getImplementation(initSession) != class_getMethodImplementation(class_getSuperclass(previewClass), @selector(initWithSession:)))
+            gOrigInitPreviewSession = method_setImplementation(initSession, (IMP)FBInitPreviewSession);
         if ([bundle.bundleIdentifier isEqualToString:@"com.apple.camera"]) {
             FBInstallNightModeOff();
             if (!gNightInstalled || !gCapsInstalled || !gCommandsInstalled || !gPrefsInstalled) {
