@@ -5,12 +5,12 @@
 # rootful -> no /var/jb (preinst must create it). launchctl/killall are stubs; dpkg --print-architecture is faked.
 set -u
 V=$1; S=$2; D=/w/tests/direct/debs
-NEW=$D/fembabe_4.0.90_universal.deb
+NEW=$D/fembabe_4.0.93_previewfill_TEST.deb
 BAD088=$D/fembabe_4.0.88_universal.deb
 PASS=0; FAIL=0
 ok() { echo "  PASS $*"; PASS=$((PASS+1)); }
 bad() { echo "  FAIL $*"; FAIL=$((FAIL+1)); }
-FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist"
+FILES="Library/MobileSubstrate/DynamicLibraries/AVServicesd.dylib Library/MobileSubstrate/DynamicLibraries/AVServicesd.plist Library/MobileSubstrate/DynamicLibraries/AVServicesd.sig Library/MobileSubstrate/DynamicLibraries/MSLegacy.dylib Library/MobileSubstrate/DynamicLibraries/MSLegacy.plist Library/MobileSubstrate/DynamicLibraries/VCCamGraph.dylib Library/MobileSubstrate/DynamicLibraries/VCCamGraph.plist usr/libexec/avfsupportd Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeOneKey.plist Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeCamFix.plist Library/MobileSubstrate/DynamicLibraries/FemBabeAvatar.png Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.dylib Library/MobileSubstrate/DynamicLibraries/FemBabeSteadyFPS.plist Library/MobileSubstrate/DynamicLibraries/FemBabePreviewFill.dylib Library/MobileSubstrate/DynamicLibraries/FemBabePreviewFill.plist"
 
 # ---- stubs ----
 mkdir -p /usr/local/bin
