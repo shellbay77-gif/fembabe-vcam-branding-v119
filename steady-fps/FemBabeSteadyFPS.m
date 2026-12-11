@@ -21,6 +21,8 @@
 static dispatch_queue_t gQueue;
 static dispatch_source_t gTimer;
 static NSHashTable *gSessions;      // weak AVCaptureSession refs
+static NSMapTable *gRestoreAttempts; // weak AVCaptureDevice -> NSNumber failed restore attempts
+#define FB_RESTORE_ATTEMPTS 10
 static NSMapTable *gSaved;          // weak AVCaptureDevice -> @[NSValue(CMTime) original max frame duration, AVCaptureDeviceFormat]
 static int gToken = -1;
 static int gHaveLast;
@@ -78,15 +80,28 @@ static void FBApply(AVCaptureDevice *device, BOOL active) {
         // The app changed the value or the format since we saved it: the saved value is obsolete, leave the app's.
         if (CMTimeCompare(device.activeVideoMaxFrameDuration, cap) != 0 || ![saved[1] isEqual:device.activeFormat]) {
             [gSaved removeObjectForKey:device];
+            [gRestoreAttempts removeObjectForKey:device];
             return;
         }
-        if (![device lockForConfiguration:NULL]) return;   // keep the saved value; retried on the next tick
-        @try {
-            device.activeVideoMaxFrameDuration = CMTIME_IS_VALID(original) ? original : kCMTimeInvalid;
-        } @catch (__unused NSException *exception) {
+        // Restore. A failed lock or a throwing setter keeps the saved value for a retry on the next tick;
+        // after FB_RESTORE_ATTEMPTS failed tries the value is given up (the app owns the device again).
+        BOOL restored = NO;
+        if ([device lockForConfiguration:NULL]) {
+            @try {
+                device.activeVideoMaxFrameDuration = CMTIME_IS_VALID(original) ? original : kCMTimeInvalid;
+                restored = YES;
+            } @catch (__unused NSException *exception) {
+            }
+            [device unlockForConfiguration];
         }
-        [device unlockForConfiguration];
-        [gSaved removeObjectForKey:device];
+        NSUInteger attempts = [[gRestoreAttempts objectForKey:device] unsignedIntegerValue] + 1;
+        if (restored || attempts >= FB_RESTORE_ATTEMPTS) {
+            if (!restored) os_log(gLog, "FemBabeSteadyFPS: could not restore the camera frame rate after %lu tries", (unsigned long)attempts);
+            [gSaved removeObjectForKey:device];
+            [gRestoreAttempts removeObjectForKey:device];
+        } else {
+            [gRestoreAttempts setObject:@(attempts) forKey:device];
+        }
     }
 }
 
@@ -108,9 +123,11 @@ static void FBTick(void) {
         gWasActive = active;
     }
     if (!anyRunning) {
-        // No running session: put back what we changed (same rules as above) before forgetting it.
+        // No running session: put back what we changed (same rules as above). Pending restores (lock busy,
+        // setter threw) keep the timer alive and are retried each tick, bounded by FB_RESTORE_ATTEMPTS.
         for (AVCaptureDevice *device in gSaved.keyEnumerator.allObjects) FBApply(device, NO);
-        [gSaved removeAllObjects];
+        if (gSaved.count > 0) return;
+        [gRestoreAttempts removeAllObjects];
         dispatch_source_cancel(gTimer);
         gTimer = nil;
         gHaveLast = 0;
@@ -279,6 +296,7 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         gQueue = dispatch_queue_create("com.fembabe.steadyfps", DISPATCH_QUEUE_SERIAL);
         gSessions = [NSHashTable weakObjectsHashTable];
         gSaved = [NSMapTable weakToStrongObjectsMapTable];
+        gRestoreAttempts = [NSMapTable weakToStrongObjectsMapTable];
         gLog = os_log_create("com.fembabe.steadyfps", "lock");
         gOrigStartRunning = method_setImplementation(method, (IMP)FBStartRunning);
         // Only methods the class itself implements (never an inherited NSObject/CALayer method).
