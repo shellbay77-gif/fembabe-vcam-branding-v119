@@ -8,6 +8,7 @@
 #include <time.h>
 #include <ptrauth.h>
 #include <notify.h>
+#include <os/lock.h>
 #include "fb_view_rect.h"
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
@@ -1252,6 +1253,9 @@ static const uint8_t slotWriteStart[16]={0x00,0x10,0x00,0xb4,0xff,0x03,0x04,0xd1
 static const uint8_t headerValuesStart[16]={0xff,0x83,0x02,0xd1,0xe9,0x23,0x03,0x6d,0xfc,0x6f,0x04,0xa9,0xfa,0x67,0x05,0xa9};
 #endif
 #define FB_PREZOOM_MIN_SOURCE_PIXELS 2100000.0   // only sources the engine actually shrinks (USB 720x1280 never is)
+static _Atomic uint64_t lastTransformTouch;            // ns uptime of the last zoom/pan tap or transform change
+static _Atomic int lastServedPrezoomStill;             // the last frame sent was a tagged still frame
+static void markTransformTouch(void){atomic_store(&lastTransformTouch,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));}
 static uintptr_t serveSourceReturn,serveRenderReturn;
 static IMP origImageWithPixelBuffer,origRender2;
 static __thread CVPixelBufferRef serveSource;          // source of the frame being served on this thread
@@ -1345,6 +1349,7 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
   BOOL supported=currentPrezoom(&z,&px,&py);
   BOOL want=supported&&z>1.0001;
   BOOL same=want==(rec.prezoomed!=0)&&(!want||(fabs(z-rec.z)<1e-6&&fabs(px-rec.px)<1e-6&&fabs(py-rec.py)<1e-6));
+  if(!same)markTransformTouch();
   if(!same&&source&&surfaceID(source)==rec.sourceID&&redrawStill(frame,source,z,px,py,want)){
    tagFrame(frame,source,want?z:1,want?px:0,want?py:0,want);
    rec.prezoomed=want;rec.z=z;rec.px=px;rec.py=py;
@@ -1356,6 +1361,7 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  }
  uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
  atomic_store(&servedPrezoomRegion,prezoomed?fb_view_pack(region):0);atomic_store(&servedPrezoomAt,now);
+ atomic_store(&lastServedPrezoomStill,tag!=NULL);
  overrideHeaderTransform=prezoomed;
  void *result=origSlotWrite(frame,seq);
  overrideHeaderTransform=0;
@@ -1370,6 +1376,55 @@ static void *headerValuesHook(float *zoom,float *panX,float *panY,int *rotation,
   if(packed)*packed=0;                    // reader then uses the floats (zoom/pan identity, rotation/flip kept)
  }
  return result;
+}
+// Responsiveness: the engine sends a still photo at only 10 fps (its frame-timer setup, 0xd9e74 [0xd52ac], drops an
+// idle still to 10 fps). With the zoom now inside the frame, a zoom/pan tap could take up to 100 ms to show and moved
+// in 100 ms steps. For 1.2 s after a tap (still frames only) the timer is re-armed at 30 fps exactly the way the
+// engine re-arms it itself (same timer, same lock, same call); afterwards the engine's own logic returns it to 10.
+#if __arm64e__
+#define AVS_PULL_RATE_FN 0xd9e74
+#define AVS_PULL_TIMER_LOCK 0x28f490
+#define AVS_PULL_TIMER 0x28f488
+#define AVS_PULL_FPS 0x28e448
+static const uint8_t pullRateStart[16]={0x7f,0x23,0x03,0xd5,0xeb,0x2b,0xbb,0x6d,0xe9,0x23,0x01,0x6d,0xf6,0x57,0x02,0xa9};
+#else
+#define AVS_PULL_RATE_FN 0xd52ac
+#define AVS_PULL_TIMER_LOCK 0x27f488
+#define AVS_PULL_TIMER 0x27f480
+#define AVS_PULL_FPS 0x27e448
+static const uint8_t pullRateStart[16]={0xeb,0x2b,0xbb,0x6d,0xe9,0x23,0x01,0x6d,0xf6,0x57,0x02,0xa9,0xf4,0x4f,0x03,0xa9};
+#endif
+#define FB_TOUCH_BOOST_NS 1200000000ull
+static uint8_t *pullRateBase;
+static void (*origPullRate)(void);
+static void boostFrameTimer(void){
+ if(!pullRateBase)return;
+ uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW),touch=atomic_load(&lastTransformTouch);
+ if(!touch||now-touch>FB_TOUCH_BOOST_NS||!atomic_load(&lastServedPrezoomStill))return;
+ os_unfair_lock_t lock=(os_unfair_lock_t)(pullRateBase+AVS_PULL_TIMER_LOCK);
+ os_unfair_lock_lock(lock);
+ void *timer=*(void * volatile *)(pullRateBase+AVS_PULL_TIMER);
+ volatile double *fps=(volatile double *)(pullRateBase+AVS_PULL_FPS);
+ if(timer&&*fps<29.9){
+  dispatch_source_set_timer((__bridge dispatch_source_t)timer,DISPATCH_TIME_NOW,NSEC_PER_SEC/30,NSEC_PER_MSEC);
+  *fps=30.0;
+ }
+ os_unfair_lock_unlock(lock);
+}
+static void pullRateHook(void){origPullRate();boostFrameTimer();}
+static void touchedTransform(void){markTransformTouch();boostFrameTimer();}   // tap: respond at once
+static IMP origPanUp,origPanDown,origPanLeft,origPanRight;
+static void panUpHook(id self,SEL _cmd){((void(*)(id,SEL))origPanUp)(self,_cmd);touchedTransform();}
+static void panDownHook(id self,SEL _cmd){((void(*)(id,SEL))origPanDown)(self,_cmd);touchedTransform();}
+static void panLeftHook(id self,SEL _cmd){((void(*)(id,SEL))origPanLeft)(self,_cmd);touchedTransform();}
+static void panRightHook(id self,SEL _cmd){((void(*)(id,SEL))origPanRight)(self,_cmd);touchedTransform();}
+static void installTouchBoost(const void *avsBase,Class overlay,void (*hookFunction)(void *,void *,void **)){
+ const uint8_t *b=(const uint8_t *)avsBase;
+ if(memcmp(b+AVS_PULL_RATE_FN,pullRateStart,16))return;                       // exact build only
+ pullRateBase=(uint8_t *)avsBase;
+ hookFunction((void *)(b+AVS_PULL_RATE_FN),(void *)pullRateHook,(void **)&origPullRate);
+ struct{const char *n;IMP h;IMP *o;}pans[]={{"panUp",(IMP)panUpHook,&origPanUp},{"panDown",(IMP)panDownHook,&origPanDown},{"panLeft",(IMP)panLeftHook,&origPanLeft},{"panRight",(IMP)panRightHook,&origPanRight}};
+ for(size_t i=0;i<4;i++){Method m=class_getInstanceMethod(overlay,sel_registerName(pans[i].n));if(m&&!strcmp(method_getTypeEncoding(m),"v16@0:8"))*pans[i].o=method_setImplementation(m,pans[i].h);}
 }
 static void installCropFirstPreview(const void *avsBase){
  static BOOL done;if(done||!avsBase||!shutterAvsBase)return;     // needs the shutter hooks (rotation owner)
@@ -1388,6 +1443,7 @@ static void installCropFirstPreview(const void *avsBase){
  hookFunction((void *)(b+AVS_SLOT_WRITE),(void *)slotWriteHook,(void **)&origSlotWrite);
  origImageWithPixelBuffer=method_setImplementation(src,(IMP)imageWithPixelBufferHook);
  origRender2=method_setImplementation(rnd,(IMP)render2Hook);
+ installTouchBoost(avsBase,overlay,hookFunction);
 }
 // ---- end crop-first ----
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
@@ -1634,8 +1690,8 @@ static void storeGalleryZoom(id overlay){
  double zoom=((double(*)(id,SEL))objc_msgSend)(overlay,sel_registerName("currentZoom"));
  if(isfinite(zoom)&&zoom>0)atomic_store(&galleryZoom,zoom);
 }
-static void zoomInHook(id self,SEL _cmd){origZoomIn(self,_cmd);storeGalleryZoom(self);}
-static void zoomOutHook(id self,SEL _cmd){origZoomOut(self,_cmd);storeGalleryZoom(self);}
+static void zoomInHook(id self,SEL _cmd){origZoomIn(self,_cmd);storeGalleryZoom(self);touchedTransform();}
+static void zoomOutHook(id self,SEL _cmd){origZoomOut(self,_cmd);storeGalleryZoom(self);touchedTransform();}
 static void installGalleryDecodeSize(const void *avsBase){
  static BOOL done;if(done||!avsBase)return;
  const uint8_t *ret=(const uint8_t *)avsBase+AVS_GALLERY_DECODER_RET;
