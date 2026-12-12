@@ -1086,6 +1086,24 @@ static int galleryRotation(void){
  int r=owner?((int(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentRotation")):lastGalleryRotation;
  return ((r%360)+360)%360;
 }
+// Render into a pixel buffer and WAIT until the GPU has finished writing it before the buffer is handed to the
+// engine/camera. -render:toCVPixelBuffer: can return while the GPU work is still in flight; a zoomed shutter crop
+// handed over that early came out with its 1-2 px detail turned to moire in most shots, and pixel-perfect in the
+// one shot where a probe happened to lock the buffer right after rendering (which forces completion).
+static BOOL renderAndWait(CIContext *context,CIImage *image,CVPixelBufferRef dst,CGRect bounds){
+ BOOL done=NO;
+ if(@available(iOS 11.0,*)){
+  CIRenderDestination *destination=[[CIRenderDestination alloc] initWithPixelBuffer:dst];
+  destination.colorSpace=nil;
+  NSError *error=nil;
+  CIRenderTask *task=[context startTaskToRender:image fromRect:bounds toDestination:destination atPoint:CGPointZero error:&error];
+  if(task&&[task waitUntilCompletedAndReturnError:&error])done=YES;
+ }
+ if(!done)[context render:image toCVPixelBuffer:dst bounds:bounds colorSpace:nil];
+ // Belt and braces: a CPU lock/unlock also waits for any pending GPU writes to the IOSurface.
+ if(CVPixelBufferLockBaseAddress(dst,kCVPixelBufferLock_ReadOnly)==kCVReturnSuccess)CVPixelBufferUnlockBaseAddress(dst,kCVPixelBufferLock_ReadOnly);
+ return YES;
+}
 static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
  size_t w=CVPixelBufferGetWidth(src),h=CVPixelBufferGetHeight(src),side=MAX(w,h);
  if(w<2||h<2||w==h||side>8192)return NULL;
@@ -1100,7 +1118,7 @@ static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
   CIImage *black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:CGRectMake(0,0,side,side)];
   CGFloat dx=floor((side-w)/2.0),dy=floor((side-h)/2.0);
   CIImage *placed=[[image imageByApplyingTransform:CGAffineTransformMakeTranslation(dx,dy)] imageByCompositingOverImage:black];
-  [context render:placed toCVPixelBuffer:dst bounds:CGRectMake(0,0,side,side) colorSpace:nil];
+  renderAndWait(context,placed,dst,CGRectMake(0,0,side,side));
  }
  CVBufferPropagateAttachments(src,dst);
  return dst;
@@ -1147,7 +1165,7 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
   if(!image){CVPixelBufferRelease(dst);return NULL;}
   CGFloat dx=floor((w-outW)/2.0),dy=floor((h-outH)/2.0);
   CIImage *cut=[[image imageByCroppingToRect:CGRectMake(dx,dy,outW,outH)] imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx,-dy)];
-  [context render:cut toCVPixelBuffer:dst bounds:CGRectMake(0,0,outW,outH) colorSpace:nil];
+  renderAndWait(context,cut,dst,CGRectMake(0,0,outW,outH));
  }
  CVBufferPropagateAttachments(src,dst);
  return dst;
@@ -1157,49 +1175,6 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
 // from the full-resolution frame the shutter is served (12 MP for a 12 MP gallery photo), so the photo matches the
 // preview's framing and keeps the original pixels instead of an enlarged 2 MP preview frame. Rotate/flip, no
 // published region, or no real zoom (fb_view_photo_crop) -> the normal centred photo crop, unchanged.
-// Serve the zoomed crop at full photo size. Measured 2026-12-12 with a resolution chart: a 978x1304 crop came out
-// with every 1 px line intact, a 616x820 crop (higher zoom) came out with 1-2 px detail turned into moire, while
-// the unzoomed shutter (a frame at full source size) is always pixel-perfect. Hypothesis: small served frames take
-// a lower-quality enlargement path downstream. So the crop is enlarged here once (Lanczos, edges clamped) into a
-// buffer of the source's own size and pixel format - the same kind of frame the 1x shutter serves, so its
-// size-dependent attachments stay valid. Any failure returns NULL and the caller serves the plain crop as before.
-static CVPixelBufferRef fullSizePhotoCopy(CVPixelBufferRef src,double x,double y,double w,double h){
- double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src);
- if(w<16||h<16)return NULL;
- double k=fmin(W/w,H/h);
- if(k<1.05)return NULL;                                                   // hardly enlarged: plain crop is fine
- size_t outW=((size_t)llround(w*k))&~(size_t)1,outH=((size_t)llround(h*k))&~(size_t)1;
- if(outW<16||outH<16||outW>8192||outH>8192)return NULL;
- OSType format=CVPixelBufferGetPixelFormatType(src);
- NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(format)};
- CVPixelBufferRef dst=NULL;
- if(CVPixelBufferCreate(kCFAllocatorDefault,outW,outH,format,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
- if(outW==(size_t)W&&outH==(size_t)H)CVBufferPropagateAttachments(src,dst);   // same size as the source: its attachments fit
- else for(NSString *key in @[(__bridge NSString *)kCVImageBufferYCbCrMatrixKey,(__bridge NSString *)kCVImageBufferColorPrimariesKey,(__bridge NSString *)kCVImageBufferTransferFunctionKey]){
-  CFTypeRef value=CVBufferCopyAttachment(src,(__bridge CFStringRef)key,NULL);    // colour only, nothing size-dependent
-  if(value){CVBufferSetAttachment(dst,(__bridge CFStringRef)key,value,kCVAttachmentMode_ShouldPropagate);CFRelease(value);}
- }
- static CIContext *context;static dispatch_once_t once;
- dispatch_once(&once,^{context=[CIContext contextWithOptions:@{kCIContextWorkingColorSpace:NSNull.null,kCIContextOutputColorSpace:NSNull.null,kCIContextCacheIntermediates:@NO}];});
- BOOL ok=NO;
- @autoreleasepool{
-  @try{
-   CIImage *image=[CIImage imageWithCVPixelBuffer:src];
-   CIImage *cut=[[[image imageByCroppingToRect:CGRectMake(x,y,w,h)] imageByApplyingTransform:CGAffineTransformMakeTranslation(-x,-y)] imageByClampingToExtent];
-   CIFilter *scale=[CIFilter filterWithName:@"CILanczosScaleTransform"];
-   if(image&&cut&&scale){
-    double sy=(double)outH/h,sx=(double)outW/w;
-    [scale setValue:cut forKey:kCIInputImageKey];
-    [scale setValue:@(sy) forKey:kCIInputScaleKey];
-    [scale setValue:@(sx/sy) forKey:kCIInputAspectRatioKey];
-    CIImage *big=[scale.outputImage imageByCroppingToRect:CGRectMake(0,0,outW,outH)];
-    if(big){[context render:big toCVPixelBuffer:dst bounds:CGRectMake(0,0,outW,outH) colorSpace:nil];ok=YES;}
-   }
-  }@catch(__unused NSException *e){ok=NO;}
- }
- if(!ok){CVPixelBufferRelease(dst);return NULL;}
- return dst;
-}
 static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
  static int token=-1,stampToken=-1;
  if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
@@ -1210,8 +1185,6 @@ static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
  if(notify_get_state(token,&state)!=NOTIFY_STATUS_OK||!fb_view_unpack(state,&r))return NULL;
  double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src),x,y,w,h;
  if(!fb_view_photo_crop(r,W,H,aspect,&x,&y,&w,&h))return NULL;
- CVPixelBufferRef big=fullSizePhotoCopy(src,x,y,w,h);
- if(big)return big;
  CVPixelBufferRef dst=NULL;
  NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)};
  if(CVPixelBufferCreate(kCFAllocatorDefault,(size_t)w,(size_t)h,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
@@ -1221,7 +1194,7 @@ static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
   CIImage *image=[CIImage imageWithCVPixelBuffer:src];
   if(!image){CVPixelBufferRelease(dst);return NULL;}
   CIImage *cut=[[image imageByCroppingToRect:CGRectMake(x,y,w,h)] imageByApplyingTransform:CGAffineTransformMakeTranslation(-x,-y)];
-  [context render:cut toCVPixelBuffer:dst bounds:CGRectMake(0,0,w,h) colorSpace:nil];
+  renderAndWait(context,cut,dst,CGRectMake(0,0,w,h));
  }
  CVBufferPropagateAttachments(src,dst);
  return dst;
