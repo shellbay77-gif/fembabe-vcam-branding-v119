@@ -56,6 +56,16 @@ int main(void) {
     /* measured screenshot: rotation 90, pan +x/+y moved the view centre to source x>centre, y(top-down)>centre */
     m = fb_region_from_display(fb_prezoom_region(3.68, 0.18, 0.18), 90);
     assert((m.u0 + m.u1) / 2 > 0.5 && (m.v0 + m.v1) / 2 < 0.5);
-    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose, rotation.");
+    /* split zoom: rotated 4:3 frame (displayed 1660x1246) on an 828x1792 screen -> fill zoom ~2.886 */
+    double s = fb_fill_zoom(1660.0 / 1246.0, 828.0 / 1792.0);
+    assert(s > 2.8 && s < 2.95);
+    assert(fb_fill_zoom(1246.0 / 1660.0, 828.0 / 1792.0) == 1);        /* unrotated: PreviewFill fills it */
+    FBViewRect w = fb_prezoom_window(2.0, 0, 0, s, 1);                     /* below the fill zoom: camera only */
+    assert(near(w.u0, 0) && near(w.u1, 1));
+    w = fb_prezoom_window(2 * s, 0, 0, s, 1);                              /* twice the fill zoom: half region */
+    assert(near(w.u1 - w.u0, 0.5) && near(w.v1 - w.v0, 0.5) && near(w.u0, 0.25));
+    w = fb_prezoom_window(2 * s, 1, 0, s, 1);                              /* full pan: visible part reaches the left edge */
+    assert(near((w.u0 + w.u1) / 2 - 0.5 / (2 * s), 0));
+    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose, rotation, split zoom.");
     return 0;
 }

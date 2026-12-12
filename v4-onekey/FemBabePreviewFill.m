@@ -53,6 +53,10 @@ static void publishView(CGRect drawn, uint64_t dw, uint64_t dh, uint64_t mirror,
     uint64_t v = fb_view_pack(r);
     if (token < 0 && notify_register_check(FB_VIEW_NOTIFY, &token) != NOTIFY_STATUS_OK) { token = -1; return; }
     if (v != last && notify_set_state(token, v) == NOTIFY_STATUS_OK) last = v;
+    static int dstToken = -1; static uint64_t lastDst;
+    uint64_t dst = ((dw & 0xffffffffull) << 32) | (dh & 0xffffffffull);
+    if (dst != lastDst && (dstToken >= 0 || notify_register_check(FB_DST_NOTIFY, &dstToken) == NOTIFY_STATUS_OK) &&
+        notify_set_state(dstToken, dst) == NOTIFY_STATUS_OK) lastDst = dst;
     // Freshness stamp, about once a second (not per frame): the shutter ignores a region older than 2 s.
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100000000ull;
     if (now - lastStamp < 10) return;
@@ -123,10 +127,12 @@ static const unsigned char notifySetterStart[16] = {0xeb,0x2b,0xba,0x6d,0xe9,0x2
 #define FB_PREZOOM_MARK (1ull << 63)
 #define FB_IDENTITY_ZOOM_PAN (200ull | (10000ull << 16) | (10000ull << 32))
 static _Atomic int prezoomOnScreen;
+static _Atomic uint64_t prezoomZoomPan;   // zoom/pan bits of the marked header on screen (identity, or the fill zoom)
 static uint64_t (*originalPackedSetter)(uint64_t);
 static uint64_t (*originalFloatSetter)(int, int, float, float, float);
 static uint64_t (*originalNotifySetter)(uint64_t);
 static uint64_t packedSetter(uint64_t packed) {
+    if (packed & FB_PREZOOM_MARK) atomic_store(&prezoomZoomPan, packed & 0xFFFFFFFFFFFFull);
     atomic_store(&prezoomOnScreen, (packed & FB_PREZOOM_MARK) ? 1 : 0);
     return originalPackedSetter(packed & ~FB_PREZOOM_MARK);
 }
@@ -136,7 +142,7 @@ static uint64_t floatSetter(int rotation, int flip, float zoom, float panX, floa
 }
 static uint64_t notifySetter(uint64_t packed) {
     if (packed && atomic_load(&prezoomOnScreen))
-        packed = (packed & ~0xFFFFFFFFFFFFull) | FB_IDENTITY_ZOOM_PAN;   // keep rotation/flip bits
+        packed = (packed & ~0xFFFFFFFFFFFFull) | (atomic_load(&prezoomZoomPan) ?: FB_IDENTITY_ZOOM_PAN);   // keep rotation/flip
     return originalNotifySetter(packed & ~FB_PREZOOM_MARK);
 }
 static void installPrezoomCameraSide(uintptr_t base, void (*hook)(void *, void *, void **)) {

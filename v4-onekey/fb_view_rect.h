@@ -14,6 +14,8 @@
  * The shutter only uses the region if this is under FB_VIEW_MAX_AGE (stale region from another app/session -> no). */
 #define FB_VIEW_STAMP_NOTIFY "com.apple.avfcache.fbviewt"
 #define FB_VIEW_MAX_AGE 20
+/* Preview destination size (live preview frames), published by FemBabePreviewFill: dw << 32 | dh. */
+#define FB_DST_NOTIFY "com.apple.avfcache.fbdst"
 
 typedef struct { double u0, v0, u1, v1; } FBViewRect;
 
@@ -22,6 +24,33 @@ static inline FBViewRect fb_view_compose(FBViewRect outer, FBViewRect r) {
     double w = outer.u1 - outer.u0, h = outer.v1 - outer.v0;
     FBViewRect o = { outer.u0 + r.u0 * w, outer.v0 + r.v0 * h, outer.u0 + r.u1 * w, outer.v0 + r.v1 * h };
     return o;
+}
+
+/* Camera "fill zoom" for a frame whose displayed shape (after rotation) is frameAspect (w/h) in a destination of
+ * dstAspect: the zoom at which the letterboxed picture just covers the destination. 1 when PreviewFill already
+ * fills it (factor <= 2, PreviewFill's own rule) or when it cannot be known. */
+static inline double fb_fill_zoom(double frameAspect, double dstAspect) {
+    if (!(frameAspect > 0) || !(dstAspect > 0)) return 1;
+    double s = fmax(frameAspect / dstAspect, dstAspect / frameAspect);
+    return (isfinite(s) && s > 2.0) ? s : 1;
+}
+
+/* Region of the displayed frame drawn into a pre-zoomed frame at panel zoom z when the camera itself still zooms by
+ * cameraZoom (the fill zoom, so the picture covers the screen like before; 1 = no camera zoom). The camera shows the
+ * centre 1/cameraZoom of the frame, so the region is s/z wide and tall (s = cameraZoom) and its visible centre part
+ * (1/z wide) is panned across the whole picture; the region may overhang the picture edges outside that visible
+ * part. Pan as fb_prezoom_region (screen space, +-1 reaches the edge). */
+static inline FBViewRect fb_prezoom_window(double z, double px, double py, double cameraZoom, int wide) {
+    if (!(cameraZoom > 1)) return fb_prezoom_region(z, px, py);
+    FBViewRect r = { 0, 0, 1, 1 };
+    if (!(z > cameraZoom) || !isfinite(z)) return r;
+    /* wide: the picture is wider than the screen, so the camera trims the sides (only the centre 1/z of the width
+     * shows) and the whole height of the region shows; otherwise top/bottom are trimmed. */
+    double w = cameraZoom / z, vis = 1.0 / z;
+    double cx = 0.5 - fmax(-1, fmin(1, px)) * (1 - (wide ? vis : w)) * 0.5;
+    double cy = 0.5 - fmax(-1, fmin(1, py)) * (1 - (wide ? w : vis)) * 0.5;
+    r.u0 = cx - w * 0.5; r.u1 = cx + w * 0.5; r.v0 = cy - w * 0.5; r.v1 = cy + w * 0.5;
+    return r;
 }
 
 /* Map a region of the DISPLAYED (rotated) frame back to the unrotated source frame. rotation is clockwise degrees
