@@ -54,6 +54,8 @@ jobs:
         run: |
           xcrun clang -Wall -Wextra -Werror tests/previewfill/test_preview_fill_geometry.c -o "$RUNNER_TEMP/pf_test"
           "$RUNNER_TEMP/pf_test"
+          xcrun clang -Wall -Wextra -Werror tests/previewfill/test_view_rect.c -o "$RUNNER_TEMP/vr_test"
+          "$RUNNER_TEMP/vr_test"
       - name: Compile signed preview fill (separate dylib; live preview black-bar fix)
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabePreviewFill.m -framework Foundation -framework CoreImage -framework CoreGraphics -o FemBabePreviewFill.dylib
