@@ -1370,7 +1370,9 @@ static void *galleryFrameStepHook(uint8_t *reader,void *a1,void *sample,void *a3
  if(reader&&sample&&bw&&bh&&fbSampleImage){
   uint64_t *tw=(uint64_t *)(reader+0x58),*th=(uint64_t *)(reader+0x60);
   if(*tw==ow&&*th==oh){
-   CVImageBufferRef image=fbSampleImage(sample);
+   // The engine hands this step the decoded image buffer itself (verified live on 4.0.105: asking it for a
+   // sample buffer's image returned nothing). Accept a pixel buffer directly; a sample buffer is unwrapped.
+   CVImageBufferRef image=CFGetTypeID((CFTypeRef)sample)==CVPixelBufferGetTypeID()?(CVImageBufferRef)sample:fbSampleImage(sample);
    if(image&&CFGetTypeID(image)==CVPixelBufferGetTypeID()&&CVPixelBufferGetWidth(image)==bw&&CVPixelBufferGetHeight(image)==bh){
     int32_t rot=*(int32_t *)(reader+0x70),*rw=(int32_t *)(reader+0x68),*rh=(int32_t *)(reader+0x6c);
     BOOL quarter=(rot==90||rot==270||rot==-90);
