@@ -9,6 +9,8 @@
 #include <string.h>
 #include <stdatomic.h>
 #include "preview_fill_geometry.h"
+#include "fb_view_rect.h"
+#include <notify.h>
 
 // ABI reconstructed from the two verified preview call sites, NOT the shutter
 // composer. Integer arguments x0..x7, the coverage pointer on stack, zoom in d0.
@@ -35,6 +37,20 @@ static const unsigned char previewStart[24] = {
 static const unsigned char previewCall[4] = {0x2f,0x01,0x00,0x94};
 #endif
 
+// Publish which part of the source the live preview shows (fractions, see fb_view_rect.h) so the shutter in
+// SpringBoard can cut a zoomed/panned photo from the full-resolution original with the same framing.
+// Only written when it changes (zoom/pan steps), never per frame.
+static void publishView(CGRect drawn, uint64_t dw, uint64_t dh, uint64_t mirror) {
+    static int token = -1; static uint64_t last;
+    FBViewRect r;
+    if (!fb_view_visible(drawn.origin.x, drawn.origin.y, drawn.size.width, drawn.size.height,
+                         (double)dw, (double)dh, (int)(mirror & 1), &r)) return;
+    uint64_t v = fb_view_pack(r);
+    if (v == last) return;
+    if (token < 0 && notify_register_check(FB_VIEW_NOTIFY, &token) != NOTIFY_STATUS_OK) { token = -1; return; }
+    if (notify_set_state(token, v) == NOTIFY_STATUS_OK) last = v;
+}
+
 static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
                            uint64_t dw, uint64_t dh, uint64_t mirror,
                            uint64_t settings, const void *snapshot,
@@ -50,7 +66,7 @@ static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
     CGRect e = out.extent;
     FBPreviewFill p = fb_preview_fill(e.origin.x,e.origin.y,
                                      e.size.width,e.size.height,dw,dh);
-    if (!p.apply) return out;
+    if (!p.apply) { publishView(e,dw,dh,mirror); return out; }
     // CIImage builds a lazy graph: no CVPixelBuffer allocation, readback,
     // decode, compression, or extra render occurs here.
     CIImage *filled = [out imageByApplyingTransform:
@@ -64,6 +80,7 @@ static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
         return out;
     CIImage *cropped = [filled imageByCroppingToRect:target];
     if (!cropped) return out;
+    publishView(ext,dw,dh,mirror);
     // Zoomed out past the edges: the picture no longer covers the frame, so leave the engine's coverage
     // answer as it was (it draws its normal background around the picture, like any camera zoomed out).
     if (covers && CGRectGetMinX(ext) <= eps && CGRectGetMinY(ext) <= eps &&

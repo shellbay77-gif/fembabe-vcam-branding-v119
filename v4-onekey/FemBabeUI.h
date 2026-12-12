@@ -7,6 +7,8 @@
 #include <stdatomic.h>
 #include <time.h>
 #include <ptrauth.h>
+#include <notify.h>
+#include "fb_view_rect.h"
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 static IMP original,originalLogin;
@@ -1150,6 +1152,37 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
  CVBufferPropagateAttachments(src,dst);
  return dst;
 }
+// Zoomed/panned shutter photo from the full-resolution original. The camera daemon (FemBabePreviewFill) publishes
+// which part of the source the live preview shows (FB_VIEW_NOTIFY); here the photo-shaped part of that region is cut
+// from the full-resolution frame the shutter is served (12 MP for a 12 MP gallery photo), so the photo matches the
+// preview's framing and keeps the original pixels instead of an enlarged 2 MP preview frame. Rotate/flip, no
+// published region, or no real zoom (fb_view_photo_crop) -> the normal centred photo crop, unchanged.
+static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
+ static int token=-1;
+ if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
+ uint64_t state=0;FBViewRect r;
+ if(notify_get_state(token,&state)!=NOTIFY_STATUS_OK||!fb_view_unpack(state,&r))return NULL;
+ double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src),x,y,w,h;
+ if(!fb_view_photo_crop(r,W,H,aspect,&x,&y,&w,&h))return NULL;
+ CVPixelBufferRef dst=NULL;
+ NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)};
+ if(CVPixelBufferCreate(kCFAllocatorDefault,(size_t)w,(size_t)h,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
+ static CIContext *context;static dispatch_once_t once;
+ dispatch_once(&once,^{context=[CIContext contextWithOptions:@{kCIContextWorkingColorSpace:NSNull.null,kCIContextOutputColorSpace:NSNull.null,kCIContextCacheIntermediates:@NO}];});
+ @autoreleasepool{
+  CIImage *image=[CIImage imageWithCVPixelBuffer:src];
+  if(!image){CVPixelBufferRelease(dst);return NULL;}
+  CIImage *cut=[[image imageByCroppingToRect:CGRectMake(x,y,w,h)] imageByApplyingTransform:CGAffineTransformMakeTranslation(-x,-y)];
+  [context render:cut toCVPixelBuffer:dst bounds:CGRectMake(0,0,w,h) colorSpace:nil];
+ }
+ CVBufferPropagateAttachments(src,dst);
+ return dst;
+}
+static BOOL galleryFlipped(void){
+ id owner=rotationOwner;
+ if(!owner||![owner respondsToSelector:sel_registerName("flipHEnabled")])return YES;   // unknown -> don't zoom-crop
+ return ((BOOL(*)(id,SEL))objc_msgSend)(owner,sel_registerName("flipHEnabled"));
+}
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
@@ -1158,7 +1191,8 @@ static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq
  // the photo shows the whole rotated picture like the preview does.
  double aspect=requestedPhotoAspect();
  if(src&&aspect>0&&r!=90&&r!=270){
-  CVPixelBufferRef filled=filledCopy(src,aspect);
+  CVPixelBufferRef filled=(r==0&&!galleryFlipped())?zoomedPhotoCopy(src,aspect):NULL;
+  if(!filled)filled=filledCopy(src,aspect);
   if(filled){uint64_t result=origServePhoto(filled,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(filled);return result;}
  }
  return origServePhoto(src,maxDim,seq,a3,outW,outH);
