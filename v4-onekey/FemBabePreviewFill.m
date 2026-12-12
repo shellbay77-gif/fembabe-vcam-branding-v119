@@ -98,6 +98,37 @@ static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
     return cropped;
 }
 
+// Still-photo pre-zoom (see FemBabeUI.h stillRenderHook): while SpringBoard publishes a fresh FB_PREZOOM_NOTIFY
+// stamp, the frames it sends are already zoomed/panned from the full-resolution photo, so the camera daemon's own
+// transform must not zoom them again. VCCamGraph copies the panel transform into a record once per frame (+0x00
+// zoom, +0x08 rotation, +0x10 pan x, +0x18 pan y, then the colour filters); for those frames zoom reads 1 and pan
+// 0. Rotation, flip and the colour filters are untouched (SpringBoard only pre-zooms with no rotation/flip).
+#if __arm64e__
+#define TRANSFORM_LOADER 0xd6b4
+static const unsigned char transformLoaderStart[16] = {
+ 0x7f,0x23,0x03,0xd5,0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91};
+#else
+#define TRANSFORM_LOADER 0xd5cc
+static const unsigned char transformLoaderStart[16] = {
+ 0xf4,0x4f,0xbe,0xa9,0xfd,0x7b,0x01,0xa9,0xfd,0x43,0x00,0x91,0xf3,0x03,0x00,0xaa};
+#endif
+static void (*originalTransformLoader)(uint8_t *);
+static BOOL prezoomFresh(void) {
+    static int token = -1;
+    if (token < 0 && notify_register_check(FB_PREZOOM_NOTIFY, &token) != NOTIFY_STATUS_OK) { token = -1; return NO; }
+    uint64_t stamp = 0;
+    if (notify_get_state(token, &stamp) != NOTIFY_STATUS_OK || !stamp) return NO;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100000000ull;
+    return now >= stamp && now - stamp <= FB_PREZOOM_MAX_AGE;
+}
+static void transformLoader(uint8_t *record) {
+    originalTransformLoader(record);
+    if (!record || !prezoomFresh()) return;
+    *(double *)(record + 0x00) = 1.0;
+    *(double *)(record + 0x10) = 0.0;
+    *(double *)(record + 0x18) = 0.0;
+}
+
 static void imageAdded(const struct mach_header *header, intptr_t slide) {
     (void)slide;
     Dl_info info;
@@ -112,6 +143,8 @@ static void imageAdded(const struct mach_header *header, intptr_t slide) {
         return;
     engineBase = base;
     hook((void *)(base+PREVIEW_FN),(void *)previewFill,(void **)&originalPreview);
+    if (!memcmp((void *)(base+TRANSFORM_LOADER),transformLoaderStart,sizeof transformLoaderStart))
+        hook((void *)(base+TRANSFORM_LOADER),(void *)transformLoader,(void **)&originalTransformLoader);
 }
 
 __attribute__((constructor)) static void start(void) {

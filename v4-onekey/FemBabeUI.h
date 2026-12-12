@@ -1179,6 +1179,7 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
 // from the full-resolution frame the shutter is served (12 MP for a 12 MP gallery photo), so the photo matches the
 // preview's framing and keeps the original pixels instead of an enlarged 2 MP preview frame. Rotate/flip, no
 // published region, or no real zoom (fb_view_photo_crop) -> the normal centred photo crop, unchanged.
+static _Atomic uint64_t prezoomRegionPacked,prezoomRegionAt;   // region of the original in the last pre-zoomed frame
 static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
  static int token=-1,stampToken=-1;
  if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
@@ -1187,6 +1188,9 @@ static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
  if(notify_get_state(stampToken,&stamp)!=NOTIFY_STATUS_OK||!stamp||now<stamp||now-stamp>FB_VIEW_MAX_AGE)return NULL;   // no live preview just now
  uint64_t state=0;FBViewRect r;
  if(notify_get_state(token,&state)!=NOTIFY_STATUS_OK||!fb_view_unpack(state,&r))return NULL;
+ FBViewRect outer;   // preview frame was pre-zoomed (still photo): its region of the original comes first
+ uint64_t pz=atomic_load(&prezoomRegionPacked),pzAt=atomic_load(&prezoomRegionAt);
+ if(pz&&pzAt&&now>=pzAt&&now-pzAt<=FB_PREZOOM_MAX_AGE&&fb_view_unpack(pz,&outer))r=fb_view_compose(outer,r);
  double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src),x,y,w,h;
  if(!fb_view_photo_crop(r,W,H,aspect,&x,&y,&w,&h))return NULL;
  CVPixelBufferRef dst=NULL;
@@ -1207,6 +1211,72 @@ static BOOL galleryFlipped(void){
  id owner=rotationOwner;
  if(!owner||![owner respondsToSelector:sel_registerName("flipHEnabled")])return YES;   // unknown -> don't zoom-crop
  return ((BOOL(*)(id,SEL))objc_msgSend)(owner,sel_registerName("flipHEnabled"));
+}
+// Sharp zoomed preview for gallery STILL photos. Every frame AVServicesd draws the full-resolution photo (already
+// scaled down in the Core Image graph) into the ~2 MP preview frame (CIContext render, return address
+// AVS_STILL_RENDER_RET; measured live: 3024x4032 photo -> 1246x1660 frame, 30/s). The camera daemon then zoomed
+// that 2 MP frame, so a zoomed preview showed only a few hundred real pixels. Here, while the panel zoom is > 1 (no
+// rotation, no flip), the zoom/pan is added to that same Core Image graph instead - Core Image samples the original
+// photo once at the effective scale, into the same frame size (no extra buffer, same per-frame work) - and the
+// camera daemon is told (FB_PREZOOM_NOTIFY) to treat the transform as zoom 1 / pan 0 for these frames.
+#if __arm64e__
+#define AVS_STILL_RENDER_RET 0x10930
+static const uint8_t stillRenderCall[16]={0xe3,0x03,0x17,0xaa,0x42,0x1d,0xaa,0x4e,0x23,0x1d,0xa9,0x4e,0x05,0xcd,0x06,0x94};
+#else
+#define AVS_STILL_RENDER_RET 0x10788
+static const uint8_t stillRenderCall[16]={0xe3,0x03,0x17,0xaa,0x42,0x1d,0xaa,0x4e,0x23,0x1d,0xa9,0x4e,0xaf,0x87,0x06,0x94};
+#endif
+static uintptr_t stillRenderReturn;
+static IMP origCIRender;
+static int prezoomToken=-1;
+static uint64_t prezoomPostedAt;
+static BOOL prezoomOn;
+static void postPrezoom(BOOL on,uint64_t now){
+ if(prezoomToken<0&&notify_register_check(FB_PREZOOM_NOTIFY,&prezoomToken)!=NOTIFY_STATUS_OK){prezoomToken=-1;return;}
+ if(on){ if(prezoomOn&&now-prezoomPostedAt<5)return; notify_set_state(prezoomToken,now); prezoomPostedAt=now; prezoomOn=YES; }
+ else if(prezoomOn){ notify_set_state(prezoomToken,0); prezoomOn=NO; }
+}
+static void stillRenderHook(id self,SEL _cmd,CIImage *image,CVPixelBufferRef buffer,CGRect bounds,CGColorSpaceRef space){
+ uintptr_t caller=(uintptr_t)ptrauth_strip(__builtin_return_address(0),ptrauth_key_return_address);
+ if(caller==stillRenderReturn&&image){
+  uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
+  id owner=rotationOwner;
+  double z=1,px=0,py=0;
+  if(owner&&galleryRotation()==0&&!galleryFlipped()){
+   z=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentZoom"));
+   px=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentPanX"));
+   py=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentPanY"));
+  }
+  CGRect e=image.extent;
+  if(z>1.001&&isfinite(z)&&z<=50&&isfinite(px)&&isfinite(py)&&e.size.width>=2&&e.size.height>=2&&isfinite(e.origin.x)){
+   FBViewRect r=fb_prezoom_region(z,px,py);
+   double W=e.size.width,H=e.size.height;
+   CGAffineTransform t=CGAffineTransformMakeTranslation(-(e.origin.x+r.u0*W),-(e.origin.y+r.v0*H));
+   t=CGAffineTransformConcat(t,CGAffineTransformMakeScale(z,z));
+   t=CGAffineTransformConcat(t,CGAffineTransformMakeTranslation(e.origin.x,e.origin.y));
+   CIImage *zoomed=[[image imageByApplyingTransform:t] imageByCroppingToRect:e];
+   if(zoomed){
+    postPrezoom(YES,now);
+    atomic_store(&prezoomRegionPacked,fb_view_pack(r));atomic_store(&prezoomRegionAt,now);
+    ((void(*)(id,SEL,CIImage*,CVPixelBufferRef,CGRect,CGColorSpaceRef))origCIRender)(self,_cmd,zoomed,buffer,bounds,space);
+    return;
+   }
+  }
+  postPrezoom(NO,now);
+  atomic_store(&prezoomRegionPacked,0);
+ }
+ ((void(*)(id,SEL,CIImage*,CVPixelBufferRef,CGRect,CGColorSpaceRef))origCIRender)(self,_cmd,image,buffer,bounds,space);
+}
+static void installStillPrezoom(const void *avsBase){
+ static BOOL done;if(done||!avsBase||!shutterAvsBase)return;          // needs the shutter hooks (rotation owner)
+ const uint8_t *ret=(const uint8_t *)avsBase+AVS_STILL_RENDER_RET;
+ if(memcmp(ret-sizeof stillRenderCall,stillRenderCall,sizeof stillRenderCall)!=0)return;   // only this exact build
+ Method m=class_getInstanceMethod(CIContext.class,@selector(render:toCVPixelBuffer:bounds:colorSpace:));
+ Class overlay=NSClassFromString(@"AVSAccessibilityOverlay");
+ if(!m||!overlay||!class_getInstanceMethod(overlay,sel_registerName("currentPanX"))||!class_getInstanceMethod(overlay,sel_registerName("currentPanY")))return;
+ done=YES;
+ stillRenderReturn=(uintptr_t)ret;
+ origCIRender=method_setImplementation(m,(IMP)stillRenderHook);
 }
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static ServePhotoFn origServePhoto;
@@ -1534,6 +1604,7 @@ static void install(unsigned attempt){
    installMemoryGateTuning(avsImageBase);
    installPullRateFloor(avsImageBase);
    installGalleryDecodeSize(avsImageBase);
+   installStillPrezoom(avsImageBase);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
