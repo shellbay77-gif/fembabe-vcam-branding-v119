@@ -20,6 +20,8 @@
 #define FB_PREZOOM_NOTIFY "com.apple.avfcache.fbprezoom"
 #define FB_PREZOOM_MAX_AGE 10
 
+typedef struct { double u0, v0, u1, v1; } FBViewRect;
+
 /* Compose: r is a region of a frame that itself shows region outer of the original (all fractions, CI coords). */
 static inline FBViewRect fb_view_compose(FBViewRect outer, FBViewRect r) {
     double w = outer.u1 - outer.u0, h = outer.v1 - outer.v0;
@@ -37,7 +39,6 @@ static inline FBViewRect fb_prezoom_region(double z, double px, double py) {
     return r;
 }
 
-typedef struct { double u0, v0, u1, v1; } FBViewRect;
 
 static inline uint16_t fb_view_q(double f) {
     if (!(f > 0)) return 0;
