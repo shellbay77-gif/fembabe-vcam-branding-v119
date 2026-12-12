@@ -58,7 +58,7 @@ jobs:
           "$RUNNER_TEMP/vr_test"
       - name: Compile signed preview fill (separate dylib; live preview black-bar fix)
         run: |
-          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabePreviewFill.m -framework Foundation -framework CoreImage -framework CoreGraphics -o FemBabePreviewFill.dylib
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabePreviewFill.m -framework Foundation -framework CoreImage -framework CoreGraphics -framework CoreVideo -framework IOSurface -o FemBabePreviewFill.dylib
           ldid -S FemBabePreviewFill.dylib
           lipo -info FemBabePreviewFill.dylib
           otool -l -arch arm64e FemBabePreviewFill.dylib | grep -A3 LC_BUILD_VERSION | head -5
