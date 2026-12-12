@@ -1373,7 +1373,14 @@ static void *headerValuesHook(float *zoom,float *panX,float *panY,int *rotation,
   if(zoom)*zoom=1.0f;
   if(panX)*panX=0.0f;
   if(panY)*panY=0.0f;
-  if(packed)*packed=0;                    // reader then uses the floats (zoom/pan identity, rotation/flip kept)
+  // Packed form the camera's reader applies (VCCamGraph 0xccac): zoom*200 | (panX+1)*10000<<16 |
+  // (panY+1)*10000<<32 | rotation/90<<48 | flip<<50 (bit 51 kept as the engine set it). Identity zoom/pan, the
+  // frame's real rotation/flip, and bit 63 (read by neither decoder) marks "this frame is pre-zoomed" for
+  // FemBabePreviewFill, which then keeps tap notifications from zooming this frame a second time.
+  if(packed){
+   uint64_t rf=*packed?(*packed&(0xFull<<48)):((uint64_t)(((rotation?*rotation:0)/90)&3)<<48)|((uint64_t)((flip&&*flip)?1:0)<<50);
+   *packed=200ull|(10000ull<<16)|(10000ull<<32)|rf|(1ull<<63);
+  }
  }
  return result;
 }
@@ -1397,22 +1404,32 @@ static const uint8_t pullRateStart[16]={0xeb,0x2b,0xbb,0x6d,0xe9,0x23,0x01,0x6d,
 #define FB_TOUCH_BOOST_NS 1200000000ull
 static uint8_t *pullRateBase;
 static void (*origPullRate)(void);
-static void boostFrameTimer(void){
- if(!pullRateBase)return;
+static BOOL boostWanted(void){
  uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW),touch=atomic_load(&lastTransformTouch);
- if(!touch||now-touch>FB_TOUCH_BOOST_NS||!atomic_load(&lastServedPrezoomStill))return;
+ return pullRateBase&&touch&&now-touch<=FB_TOUCH_BOOST_NS&&atomic_load(&lastServedPrezoomStill);
+}
+// Re-arm at 30 fps once (not every tick: re-arming each tick made frames fire twice and unevenly). fireNow: a tap
+// wants the next frame at once; from the timer path the next frame comes one 30 fps period later.
+static void boostFrameTimer(BOOL fireNow){
+ if(!boostWanted())return;
  os_unfair_lock_t lock=(os_unfair_lock_t)(pullRateBase+AVS_PULL_TIMER_LOCK);
  os_unfair_lock_lock(lock);
  void *timer=*(void * volatile *)(pullRateBase+AVS_PULL_TIMER);
  volatile double *fps=(volatile double *)(pullRateBase+AVS_PULL_FPS);
  if(timer&&*fps<29.9){
-  dispatch_source_set_timer((__bridge dispatch_source_t)timer,DISPATCH_TIME_NOW,NSEC_PER_SEC/30,NSEC_PER_MSEC);
+  dispatch_source_set_timer((__bridge dispatch_source_t)timer,fireNow?DISPATCH_TIME_NOW:dispatch_time(DISPATCH_TIME_NOW,(int64_t)(NSEC_PER_SEC/30)),NSEC_PER_SEC/30,NSEC_PER_MSEC);
   *fps=30.0;
  }
  os_unfair_lock_unlock(lock);
 }
-static void pullRateHook(void){origPullRate();boostFrameTimer();}
-static void touchedTransform(void){markTransformTouch();boostFrameTimer();}   // tap: respond at once
+// While boosting at 30 fps the engine's own rate logic is skipped (it would drop an idle still back to 10 and
+// re-arm the timer every tick); once the boost window ends it runs again and returns the still to 10 fps.
+static void pullRateHook(void){
+ if(boostWanted()&&*(volatile double *)(pullRateBase+AVS_PULL_FPS)>=29.9)return;
+ origPullRate();
+ boostFrameTimer(NO);
+}
+static void touchedTransform(void){markTransformTouch();boostFrameTimer(YES);}   // tap: respond at once
 static IMP origPanUp,origPanDown,origPanLeft,origPanRight;
 static void panUpHook(id self,SEL _cmd){((void(*)(id,SEL))origPanUp)(self,_cmd);touchedTransform();}
 static void panDownHook(id self,SEL _cmd){((void(*)(id,SEL))origPanDown)(self,_cmd);touchedTransform();}

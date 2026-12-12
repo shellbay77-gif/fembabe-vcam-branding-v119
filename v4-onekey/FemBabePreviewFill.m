@@ -98,6 +98,56 @@ static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
     return cropped;
 }
 
+// Crop-first gallery preview, camera side. SpringBoard pre-zooms still frames (zoom/pan inside the pixels) and writes
+// that frame's header with identity zoom/pan plus bit 63 as a marker (packed form, see FemBabeUI.h). VCCamGraph
+// applies each frame's header (slot reader -> packed setter 0xccac / float setter 0xcb68), but tap notifications also
+// set zoom/pan directly (0x10c50) - on a pre-zoomed frame that would zoom it twice until the next frame's header.
+// So: the packed setter records whether the frame on screen is pre-zoomed (marker) and strips the marker; the float
+// setter (never used for marked frames) clears it; while it is set, tap notifications keep their rotation/flip but
+// get identity zoom/pan. Ordinary frames (no marker) restore normal behaviour immediately.
+#if __arm64e__
+#define VCC_PACKED_SETTER 0xccac
+#define VCC_FLOAT_SETTER 0xcb68
+#define VCC_NOTIFY_SETTER 0x10c50
+static const unsigned char packedSetterStart[16] = {0x40,0x08,0x00,0xb4,0x7f,0x23,0x03,0xd5,0xeb,0x2b,0xbb,0x6d,0xe9,0x23,0x01,0x6d};
+static const unsigned char floatSetterStart[16] = {0x7f,0x23,0x03,0xd5,0xeb,0x2b,0xbb,0x6d,0xe9,0x23,0x01,0x6d,0xf6,0x57,0x02,0xa9};
+static const unsigned char notifySetterStart[16] = {0x7f,0x23,0x03,0xd5,0xeb,0x2b,0xba,0x6d,0xe9,0x23,0x01,0x6d,0xf8,0x5f,0x02,0xa9};
+#else
+#define VCC_PACKED_SETTER 0xcc60
+#define VCC_FLOAT_SETTER 0xcb30
+#define VCC_NOTIFY_SETTER 0x10ae8
+static const unsigned char packedSetterStart[16] = {0xa0,0x07,0x00,0xb4,0xeb,0x2b,0xbb,0x6d,0xe9,0x23,0x01,0x6d,0xf6,0x57,0x02,0xa9};
+static const unsigned char floatSetterStart[16] = {0xeb,0x2b,0xbb,0x6d,0xe9,0x23,0x01,0x6d,0xf6,0x57,0x02,0xa9,0xf4,0x4f,0x03,0xa9};
+static const unsigned char notifySetterStart[16] = {0xeb,0x2b,0xba,0x6d,0xe9,0x23,0x01,0x6d,0xf8,0x5f,0x02,0xa9,0xf6,0x57,0x03,0xa9};
+#endif
+#define FB_PREZOOM_MARK (1ull << 63)
+#define FB_IDENTITY_ZOOM_PAN (200ull | (10000ull << 16) | (10000ull << 32))
+static _Atomic int prezoomOnScreen;
+static uint64_t (*originalPackedSetter)(uint64_t);
+static uint64_t (*originalFloatSetter)(int, int, float, float, float);
+static uint64_t (*originalNotifySetter)(uint64_t);
+static uint64_t packedSetter(uint64_t packed) {
+    atomic_store(&prezoomOnScreen, (packed & FB_PREZOOM_MARK) ? 1 : 0);
+    return originalPackedSetter(packed & ~FB_PREZOOM_MARK);
+}
+static uint64_t floatSetter(int rotation, int flip, float zoom, float panX, float panY) {
+    atomic_store(&prezoomOnScreen, 0);
+    return originalFloatSetter(rotation, flip, zoom, panX, panY);
+}
+static uint64_t notifySetter(uint64_t packed) {
+    if (packed && atomic_load(&prezoomOnScreen))
+        packed = (packed & ~0xFFFFFFFFFFFFull) | FB_IDENTITY_ZOOM_PAN;   // keep rotation/flip bits
+    return originalNotifySetter(packed & ~FB_PREZOOM_MARK);
+}
+static void installPrezoomCameraSide(uintptr_t base, void (*hook)(void *, void *, void **)) {
+    if (memcmp((void *)(base + VCC_PACKED_SETTER), packedSetterStart, 16) ||
+        memcmp((void *)(base + VCC_FLOAT_SETTER), floatSetterStart, 16) ||
+        memcmp((void *)(base + VCC_NOTIFY_SETTER), notifySetterStart, 16)) return;   // all three or none
+    hook((void *)(base + VCC_FLOAT_SETTER), (void *)floatSetter, (void **)&originalFloatSetter);
+    hook((void *)(base + VCC_NOTIFY_SETTER), (void *)notifySetter, (void **)&originalNotifySetter);
+    hook((void *)(base + VCC_PACKED_SETTER), (void *)packedSetter, (void **)&originalPackedSetter);
+}
+
 static void imageAdded(const struct mach_header *header, intptr_t slide) {
     (void)slide;
     Dl_info info;
@@ -112,6 +162,7 @@ static void imageAdded(const struct mach_header *header, intptr_t slide) {
         return;
     engineBase = base;
     hook((void *)(base+PREVIEW_FN),(void *)previewFill,(void **)&originalPreview);
+    installPrezoomCameraSide(base, hook);
 }
 
 __attribute__((constructor)) static void start(void) {
