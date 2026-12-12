@@ -5,7 +5,7 @@
 # rootful -> no /var/jb (preinst must create it). launchctl/killall are stubs; dpkg --print-architecture is faked.
 set -u
 V=$1; S=$2; D=/w/tests/direct/debs
-NEW=$D/fembabe_4.0.99_TEST.deb
+NEW=$D/fembabe_4.0.101_TEST.deb
 BAD088=$D/fembabe_4.0.88_universal.deb
 PASS=0; FAIL=0
 ok() { echo "  PASS $*"; PASS=$((PASS+1)); }
