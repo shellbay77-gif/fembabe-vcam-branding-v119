@@ -1,7 +1,6 @@
 // SOURCE CANDIDATE ONLY: requires an Apple arm64/arm64e link and device testing.
 // A separate preview hook; existing CamFix/shutter source is not modified.
 #import <CoreImage/CoreImage.h>
-#import <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <ptrauth.h>
@@ -61,13 +60,15 @@ static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
     CGRect ext = filled.extent;
     const double eps = 0.01;
     if (!isfinite(ext.origin.x) || !isfinite(ext.origin.y) ||
-        !isfinite(ext.size.width) || !isfinite(ext.size.height) ||
-        CGRectGetMinX(ext) > eps || CGRectGetMinY(ext) > eps ||
-        CGRectGetMaxX(ext) < dw-eps || CGRectGetMaxY(ext) < dh-eps)
+        !isfinite(ext.size.width) || !isfinite(ext.size.height))
         return out;
     CIImage *cropped = [filled imageByCroppingToRect:target];
     if (!cropped) return out;
-    if (covers) *covers = true;
+    // Zoomed out past the edges: the picture no longer covers the frame, so leave the engine's coverage
+    // answer as it was (it draws its normal background around the picture, like any camera zoomed out).
+    if (covers && CGRectGetMinX(ext) <= eps && CGRectGetMinY(ext) <= eps &&
+        CGRectGetMaxX(ext) >= dw-eps && CGRectGetMaxY(ext) >= dh-eps)
+        *covers = true;
     return cropped;
 }
 
@@ -87,31 +88,6 @@ static void imageAdded(const struct mach_header *header, intptr_t slide) {
     hook((void *)(base+PREVIEW_FN),(void *)previewFill,(void **)&originalPreview);
 }
 
-// ---- GPU compositing for VCCamGraph (4.0.96 test) ----
-// VCCamGraph creates its two Core Image contexts (live preview compositor and render step) with
-// kCIContextUseSoftwareRenderer = YES, so every injected frame is composited on the CPU. In Photo mode the camera's
-// buffer is 12 MP (4032x3024) and the CPU only manages ~20 of the 30 frames a second; Video mode (~2 MP) keeps up.
-// Here only contexts created by VCCamGraph get that one option turned off. Every other option is kept exactly
-// (null working/output colour spaces = no colour conversion, no cached intermediates), so the pixel math is the same.
-static IMP originalContextWithOptions;
-static id contextWithOptionsHook(id self, SEL _cmd, NSDictionary *options) {
-    Dl_info caller;
-    void *ret = ptrauth_strip(__builtin_return_address(0), ptrauth_key_return_address);
-    if ([options isKindOfClass:NSDictionary.class] && [options[kCIContextUseSoftwareRenderer] boolValue] &&
-        dladdr(ret, &caller) && caller.dli_fname && strstr(caller.dli_fname, "/VCCamGraph.dylib")) {
-        NSMutableDictionary *gpu = [options mutableCopy];
-        gpu[kCIContextUseSoftwareRenderer] = @NO;
-        options = gpu;
-    }
-    return ((id (*)(id, SEL, NSDictionary *))originalContextWithOptions)(self, _cmd, options);
-}
-static void installGPUContexts(void) {
-    Method m = class_getClassMethod(CIContext.class, @selector(contextWithOptions:));
-    if (!m) return;
-    originalContextWithOptions = method_setImplementation(m, (IMP)contextWithOptionsHook);
-}
-
 __attribute__((constructor)) static void start(void) {
-    installGPUContexts();
     _dyld_register_func_for_add_image(imageAdded);
 }
