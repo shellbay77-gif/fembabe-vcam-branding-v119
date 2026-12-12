@@ -76,6 +76,7 @@ static void FBCallOrig(id device, float value) {
 
 // Swizzled -setMinimumFrameRate:. Record what the app asked for; feed the device >= 30 while holding.
 static void FBSetMinimumFrameRate(id self, SEL _cmd, float requested) {
+    (void)_cmd;
     @try {
         [gRequested setObject:@(requested) forKey:self];
         [gDevices addObject:self];
