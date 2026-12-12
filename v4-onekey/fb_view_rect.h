@@ -14,31 +14,8 @@
  * The shutter only uses the region if this is under FB_VIEW_MAX_AGE (stale region from another app/session -> no). */
 #define FB_VIEW_STAMP_NOTIFY "com.apple.avfcache.fbviewt"
 #define FB_VIEW_MAX_AGE 20
-/* Still-photo pre-zoom: SpringBoard draws the zoomed/panned region of the full-resolution photo into the normal
- * preview frame and publishes the uptime stamp (0.1 s) of the last pre-zoomed frame here; while it is fresh the
- * camera daemon treats the panel transform as zoom 1 / pan 0 so the frame is not zoomed a second time. 0 = off. */
-#define FB_PREZOOM_NOTIFY "com.apple.avfcache.fbprezoom"
-#define FB_PREZOOM_MAX_AGE 10
 
 typedef struct { double u0, v0, u1, v1; } FBViewRect;
-
-/* Compose: r is a region of a frame that itself shows region outer of the original (all fractions, CI coords). */
-static inline FBViewRect fb_view_compose(FBViewRect outer, FBViewRect r) {
-    double w = outer.u1 - outer.u0, h = outer.v1 - outer.v0;
-    FBViewRect o = { outer.u0 + r.u0 * w, outer.v0 + r.v0 * h, outer.u0 + r.u1 * w, outer.v0 + r.v1 * h };
-    return o;
-}
-
-/* Region of the original shown at panel zoom z (> 1) and pan (px, py in -1..1; positive pan moves the picture
- * right/up, so the region moves left/down - the same direction the camera daemon's own pan used). */
-static inline FBViewRect fb_prezoom_region(double z, double px, double py) {
-    FBViewRect r = { 0, 0, 1, 1 };
-    if (!(z > 1.0) || !isfinite(z)) return r;
-    double w = 1.0 / z, cx = 0.5 - fmax(-1, fmin(1, px)) * (1 - w) * 0.5, cy = 0.5 - fmax(-1, fmin(1, py)) * (1 - w) * 0.5;
-    r.u0 = cx - w * 0.5; r.u1 = cx + w * 0.5; r.v0 = cy - w * 0.5; r.v1 = cy + w * 0.5;
-    return r;
-}
-
 
 static inline uint16_t fb_view_q(double f) {
     if (!(f > 0)) return 0;
