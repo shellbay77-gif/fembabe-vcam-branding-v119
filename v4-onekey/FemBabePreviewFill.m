@@ -40,8 +40,12 @@ static const unsigned char previewCall[4] = {0x2f,0x01,0x00,0x94};
 // Publish which part of the source the live preview shows (fractions, see fb_view_rect.h) so the shutter in
 // SpringBoard can cut a zoomed/panned photo from the full-resolution original with the same framing.
 // Only written when it changes (zoom/pan steps), never per frame.
-static void publishView(CGRect drawn, uint64_t dw, uint64_t dh, uint64_t mirror) {
+static void publishView(CGRect drawn, uint64_t dw, uint64_t dh, uint64_t mirror, uint64_t settings) {
     static int token = -1; static uint64_t last;
+    // Live preview frames only. At the shutter the same call draws one photo frame into a sideways 1920x1440
+    // destination with settings=1 (measured live 2026-12-12: preview 828x1792 settings=0, shutter 1920x1440
+    // settings=1); its region is rotated, and publishing it made the photo wider and shifted.
+    if (settings != 0) return;
     FBViewRect r;
     if (!fb_view_visible(drawn.origin.x, drawn.origin.y, drawn.size.width, drawn.size.height,
                          (double)dw, (double)dh, (int)(mirror & 1), &r)) return;
@@ -66,7 +70,7 @@ static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
     CGRect e = out.extent;
     FBPreviewFill p = fb_preview_fill(e.origin.x,e.origin.y,
                                      e.size.width,e.size.height,dw,dh);
-    if (!p.apply) { publishView(e,dw,dh,mirror); return out; }
+    if (!p.apply) { publishView(e,dw,dh,mirror,settings); return out; }
     // CIImage builds a lazy graph: no CVPixelBuffer allocation, readback,
     // decode, compression, or extra render occurs here.
     CIImage *filled = [out imageByApplyingTransform:
@@ -80,7 +84,7 @@ static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,
         return out;
     CIImage *cropped = [filled imageByCroppingToRect:target];
     if (!cropped) return out;
-    publishView(ext,dw,dh,mirror);
+    publishView(ext,dw,dh,mirror,settings);
     // Zoomed out past the edges: the picture no longer covers the frame, so leave the engine's coverage
     // answer as it was (it draws its normal background around the picture, like any camera zoomed out).
     if (covers && CGRectGetMinX(ext) <= eps && CGRectGetMinY(ext) <= eps &&
