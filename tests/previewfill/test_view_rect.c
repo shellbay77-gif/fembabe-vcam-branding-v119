@@ -40,6 +40,22 @@ int main(void) {
     FBViewRect inner = { 0.25, 0.25, 0.75, 0.75 };
     FBViewRect c = fb_view_compose(fb_prezoom_region(2, 0, 0), inner);
     assert(near(c.u0, 0.375) && near(c.u1, 0.625) && near(c.v0, 0.375) && near(c.v1, 0.625));
-    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose.");
+    /* rotation: displayed region back to the source. Measured: rotate clockwise = 90; displayed left = source
+       bottom (top-down), displayed bottom = source right. A region at the displayed left edge (U 0..0.25) is at the
+       source's bottom (CI v 0..0.25 = bottom); at the displayed bottom (V 0..0.25) it is the source's right. */
+    FBViewRect left = { 0, 0, 0.25, 1 }, bottom = { 0, 0, 1, 0.25 };
+    FBViewRect m = fb_region_from_display(left, 90);
+    assert(near(m.u0, 0) && near(m.u1, 1) && near(m.v0, 0) && near(m.v1, 0.25));
+    m = fb_region_from_display(bottom, 90);
+    assert(near(m.u0, 0.75) && near(m.u1, 1) && near(m.v0, 0) && near(m.v1, 1));
+    m = fb_region_from_display(left, 180);  assert(near(m.u0, 0.75) && near(m.u1, 1));
+    m = fb_region_from_display(left, 270);  assert(near(m.v0, 0.75) && near(m.v1, 1));
+    m = fb_region_from_display(left, 0);    assert(near(m.u0, 0) && near(m.u1, 0.25));
+    /* a centred zoom region is the same centred region for every rotation */
+    for (int r = 0; r < 360; r += 90) { m = fb_region_from_display(fb_prezoom_region(2, 0, 0), r); assert(near(m.u0, 0.25) && near(m.u1, 0.75) && near(m.v0, 0.25) && near(m.v1, 0.75)); }
+    /* measured screenshot: rotation 90, pan +x/+y moved the view centre to source x>centre, y(top-down)>centre */
+    m = fb_region_from_display(fb_prezoom_region(3.68, 0.18, 0.18), 90);
+    assert((m.u0 + m.u1) / 2 > 0.5 && (m.v0 + m.v1) / 2 < 0.5);
+    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose, rotation.");
     return 0;
 }

@@ -1265,16 +1265,18 @@ static void *(*origHeaderValues)(float *,float *,float *,int *,int *,uint64_t *)
 static __strong CIContext *engineContext;              // the engine's own context (same colour handling)
 static CFStringRef const kFBPrezoomTag=CFSTR("com.fembabe.prezoom");          // NSData FBPrezoomRecord
 static CFStringRef const kFBPrezoomSource=CFSTR("com.fembabe.prezoom.source"); // full-resolution source buffer
-typedef struct{double z,px,py;uint32_t prezoomed;uint32_t sourceID;}FBPrezoomRecord;
+typedef struct{double z,px,py;uint32_t prezoomed;uint32_t sourceID;int32_t rotation;int32_t pad;}FBPrezoomRecord;
 static uint64_t recentRenderAt[4];static unsigned recentRenderIndex;
 static BOOL looksLikeVideo(uint64_t now){            // 4 shrink renders within 1 s = moving video, not a still
  recentRenderAt[recentRenderIndex++&3]=now;
  uint64_t oldest=recentRenderAt[recentRenderIndex&3];
  return oldest&&now-oldest<1000000000ull;
 }
-static BOOL currentPrezoom(double *z,double *px,double *py){   // supported transform? (zoom >= 1, no rotation/flip)
+static BOOL currentPrezoom(double *z,double *px,double *py,int *rot){   // supported? (zoom >= 1, any quarter rotation, no flip)
  id owner=rotationOwner;
- if(!owner||galleryRotation()!=0||galleryFlipped())return NO;
+ if(!owner||galleryFlipped())return NO;
+ *rot=galleryRotation();
+ if(*rot%90)return NO;
  *z=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentZoom"));
  *px=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentPanX"));
  *py=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentPanY"));
@@ -1282,9 +1284,11 @@ static BOOL currentPrezoom(double *z,double *px,double *py){   // supported tran
 }
 static uint32_t surfaceID(CVPixelBufferRef b){IOSurfaceRef s=b?CVPixelBufferGetIOSurface(b):NULL;return s?IOSurfaceGetID(s):0;}
 // The engine's graph for a frame: the source scaled to the frame buffer, plus our zoom/pan (identity when z == 1).
-static CIImage *prezoomImage(CIImage *engineImage,double z,double px,double py,FBViewRect *outRegion){
+// Zoom/pan are screen-space controls (measured): the region is chosen in the displayed (rotated) frame and mapped
+// back to the unrotated source, which is what this frame holds; the camera still applies the rotation itself.
+static CIImage *prezoomImage(CIImage *engineImage,double z,double px,double py,int rot,FBViewRect *outRegion){
  CGRect e=engineImage.extent;
- FBViewRect r=fb_prezoom_region(z,px,py);
+ FBViewRect r=fb_region_from_display(fb_prezoom_region(z,px,py),rot);
  if(outRegion)*outRegion=r;
  if(!(z>1.0001))return engineImage;
  double W=e.size.width,H=e.size.height;
@@ -1293,8 +1297,8 @@ static CIImage *prezoomImage(CIImage *engineImage,double z,double px,double py,F
  t=CGAffineTransformConcat(t,CGAffineTransformMakeTranslation(e.origin.x,e.origin.y));
  return [[engineImage imageByApplyingTransform:t] imageByCroppingToRect:e];
 }
-static void tagFrame(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,BOOL prezoomed){
- FBPrezoomRecord rec={z,px,py,prezoomed?1u:0u,surfaceID(source)};
+static void tagFrame(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,int rot,BOOL prezoomed){
+ FBPrezoomRecord rec={z,px,py,prezoomed?1u:0u,surfaceID(source),rot,0};
  CVBufferSetAttachment(frame,kFBPrezoomTag,(__bridge CFDataRef)[NSData dataWithBytes:&rec length:sizeof rec],kCVAttachmentMode_ShouldNotPropagate);
  CVBufferSetAttachment(frame,kFBPrezoomSource,source,kCVAttachmentMode_ShouldNotPropagate);
 }
@@ -1312,19 +1316,19 @@ static void render2Hook(CIContext *self,SEL _cmd,CIImage *image,CVPixelBufferRef
  if(caller!=serveRenderReturn||!image||!frame||!source){((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
  serveSource=NULL;
  engineContext=self;
- double z=1,px=0,py=0;
+ double z=1,px=0,py=0;int rot=0;
  BOOL still=!looksLikeVideo(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
  BOOL big=(double)CVPixelBufferGetWidth(source)*(double)CVPixelBufferGetHeight(source)>=FB_PREZOOM_MIN_SOURCE_PIXELS;
  if(!still||!big){untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
- BOOL supported=currentPrezoom(&z,&px,&py);
+ BOOL supported=currentPrezoom(&z,&px,&py,&rot);
  BOOL prezoomed=supported&&z>1.0001;
- CIImage *drawn=prezoomed?prezoomImage(image,z,px,py,NULL):image;
+ CIImage *drawn=prezoomed?prezoomImage(image,z,px,py,rot,NULL):image;
  if(!drawn){drawn=image;prezoomed=NO;}
  ((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,drawn,frame);
- tagFrame(frame,source,prezoomed?z:1,prezoomed?px:0,prezoomed?py:0,prezoomed);   // still frame: remember its source
+ tagFrame(frame,source,prezoomed?z:1,prezoomed?px:0,prezoomed?py:0,prezoomed?rot:0,prezoomed);   // still frame: remember its source
 }
 // Re-draw a cached still frame for the current transform (or back to plain when unsupported). NO on any failure.
-static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,BOOL prezoom){
+static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,int rot,BOOL prezoom){
  CIContext *context=engineContext;
  if(!context||!source)return NO;
  BOOL ok=NO;
@@ -1333,7 +1337,7 @@ static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,
   double sw=CVPixelBufferGetWidth(source),fw=CVPixelBufferGetWidth(frame),fh=CVPixelBufferGetHeight(frame);
   if(src&&sw>0){
    CIImage *engineImage=[src imageByApplyingTransform:CGAffineTransformMakeScale(fw/sw,fw/sw)];
-   CIImage *drawn=prezoom?prezoomImage(engineImage,z,px,py,NULL):engineImage;
+   CIImage *drawn=prezoom?prezoomImage(engineImage,z,px,py,rot,NULL):engineImage;
    if(drawn)ok=renderAndWait(context,drawn,frame,CGRectMake(0,0,fw,fh));
   }
  }
@@ -1345,22 +1349,24 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  if(tag&&CFGetTypeID(tag)==CFDataGetTypeID()&&CFDataGetLength(tag)==sizeof(FBPrezoomRecord)){
   FBPrezoomRecord rec;memcpy(&rec,CFDataGetBytePtr(tag),sizeof rec);
   CVPixelBufferRef source=(CVPixelBufferRef)CVBufferGetAttachment(frame,kFBPrezoomSource,NULL);
-  double z=1,px=0,py=0;
-  BOOL supported=currentPrezoom(&z,&px,&py);
+  double z=1,px=0,py=0;int rot=0;
+  BOOL supported=currentPrezoom(&z,&px,&py,&rot);
   BOOL want=supported&&z>1.0001;
-  BOOL same=want==(rec.prezoomed!=0)&&(!want||(fabs(z-rec.z)<1e-6&&fabs(px-rec.px)<1e-6&&fabs(py-rec.py)<1e-6));
+  BOOL same=want==(rec.prezoomed!=0)&&(!want||(fabs(z-rec.z)<1e-6&&fabs(px-rec.px)<1e-6&&fabs(py-rec.py)<1e-6&&rot==rec.rotation));
   if(!same)markTransformTouch();
-  if(!same&&source&&surfaceID(source)==rec.sourceID&&redrawStill(frame,source,z,px,py,want)){
-   tagFrame(frame,source,want?z:1,want?px:0,want?py:0,want);
-   rec.prezoomed=want;rec.z=z;rec.px=px;rec.py=py;
+  if(!same&&source&&surfaceID(source)==rec.sourceID&&redrawStill(frame,source,z,px,py,rot,want)){
+   tagFrame(frame,source,want?z:1,want?px:0,want?py:0,want?rot:0,want);
+   rec.prezoomed=want;rec.z=z;rec.px=px;rec.py=py;rec.rotation=want?rot:0;
   }
   // Whatever the pixels hold now decides the header: pre-zoomed pixels always get an identity zoom/pan header
   // (even if a redraw failed), plain pixels keep the engine's transform. Never a mismatch.
   prezoomed=rec.prezoomed!=0;
-  if(prezoomed)region=fb_prezoom_region(rec.z,rec.px,rec.py);
+  // The shutter composition only applies to unrotated photos (rotated photos are served whole, as before).
+  if(prezoomed)region=rec.rotation==0?fb_prezoom_region(rec.z,rec.px,rec.py):(FBViewRect){0,0,1,1};
  }
  uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
- atomic_store(&servedPrezoomRegion,prezoomed?fb_view_pack(region):0);atomic_store(&servedPrezoomAt,now);
+ BOOL composable=prezoomed&&!(region.u0==0&&region.v0==0&&region.u1==1&&region.v1==1);
+ atomic_store(&servedPrezoomRegion,composable?fb_view_pack(region):0);atomic_store(&servedPrezoomAt,now);
  atomic_store(&lastServedPrezoomStill,tag!=NULL);
  overrideHeaderTransform=prezoomed;
  void *result=origSlotWrite(frame,seq);

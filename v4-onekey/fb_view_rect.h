@@ -24,6 +24,27 @@ static inline FBViewRect fb_view_compose(FBViewRect outer, FBViewRect r) {
     return o;
 }
 
+/* Map a region of the DISPLAYED (rotated) frame back to the unrotated source frame. rotation is clockwise degrees
+ * (0/90/180/270; the engine's "rotate clockwise" = 90, measured with a chart). CI coordinates (v up) both sides. */
+static inline FBViewRect fb_region_from_display(FBViewRect d, int rotation) {
+    double cu[2] = { d.u0, d.u1 }, cv[2] = { d.v0, d.v1 }, su[4], sv[4];
+    for (int i = 0; i < 4; i++) {
+        double U = cu[i & 1], V = cv[i >> 1];
+        switch (((rotation % 360) + 360) % 360) {
+            case 90:  su[i] = 1 - V; sv[i] = U;     break;
+            case 180: su[i] = 1 - U; sv[i] = 1 - V; break;
+            case 270: su[i] = V;     sv[i] = 1 - U; break;
+            default:  su[i] = U;     sv[i] = V;     break;
+        }
+    }
+    FBViewRect r = { su[0], sv[0], su[0], sv[0] };
+    for (int i = 1; i < 4; i++) {
+        r.u0 = fmin(r.u0, su[i]); r.u1 = fmax(r.u1, su[i]);
+        r.v0 = fmin(r.v0, sv[i]); r.v1 = fmax(r.v1, sv[i]);
+    }
+    return r;
+}
+
 /* Region of the source shown at panel zoom z (>= 1) and pan (px, py in -1..1). Positive pan moves the picture
  * right/up (the region moves left/down), the direction the camera daemon's own pan used. Pan +-1 reaches the edge. */
 static inline FBViewRect fb_prezoom_region(double z, double px, double py) {
