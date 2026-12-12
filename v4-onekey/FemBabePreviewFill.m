@@ -2,6 +2,7 @@
 // A separate preview hook; existing CamFix/shutter source is not modified.
 #import <CoreImage/CoreImage.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <dlfcn.h>
 #include <ptrauth.h>
