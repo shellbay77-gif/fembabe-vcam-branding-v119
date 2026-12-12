@@ -1298,6 +1298,7 @@ static int32_t (*origDecoderCreate)(CFAllocatorRef,const void *,CFDictionaryRef,
 static uintptr_t galleryDecoderReturn;
 static _Atomic double galleryScreenAspect;
 static _Atomic double galleryZoom=1.0;
+static _Atomic uint64_t galleryOrigW,galleryOrigH,galleryBigW,galleryBigH;   // last enlarged gallery decoder
 // Main thread only, once SpringBoard's UIApplication exists (retries every 2 s for up to a minute).
 static void readGalleryScreenAspect(unsigned attempt){
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(attempt?2:5)*(int64_t)NSEC_PER_SEC),dispatch_get_main_queue(),^{
@@ -1337,11 +1338,60 @@ static int32_t decoderCreateHook(CFAllocatorRef allocator,const void *format,CFD
  FBVideoDims dims=fbFormatDims(format);
  double w=[wv doubleValue],h=[hv doubleValue],k=galleryDecodeScale(w,h,dims.width,dims.height);
  if(k<=1.0)return origDecoderCreate(allocator,format,spec,attrs,callback,out);
+ long bw=((long)llround(w*k))&~1L,bh=((long)llround(h*k))&~1L;
  NSMutableDictionary *bigger=[a mutableCopy];
- bigger[(__bridge NSString *)kCVPixelBufferWidthKey]=@(((long)llround(w*k))&~1L);
- bigger[(__bridge NSString *)kCVPixelBufferHeightKey]=@(((long)llround(h*k))&~1L);
- return origDecoderCreate(allocator,format,spec,(__bridge CFDictionaryRef)bigger,callback,out);
+ bigger[(__bridge NSString *)kCVPixelBufferWidthKey]=@(bw);
+ bigger[(__bridge NSString *)kCVPixelBufferHeightKey]=@(bh);
+ int32_t status=origDecoderCreate(allocator,format,spec,(__bridge CFDictionaryRef)bigger,callback,out);
+ if(status==0){
+  atomic_store(&galleryOrigW,(uint64_t)w);atomic_store(&galleryOrigH,(uint64_t)h);
+  atomic_store(&galleryBigW,(uint64_t)bw);atomic_store(&galleryBigH,(uint64_t)bh);
+  return status;
+ }
+ atomic_store(&galleryBigW,0);atomic_store(&galleryBigH,0);
+ return origDecoderCreate(allocator,format,spec,attrs,callback,out);      // bigger size refused: engine's own size
 }
+// The frame step after the decoder (AVServicesd+0x533a8 arm64e / +0x51af0 arm64) compares each decoded frame to its
+// own target (+0x58 width, +0x60 height, +0x68/+0x6c rotation-pool size, +0x70 rotation, +0x74 format) and
+// resizes any other size back down to it - so the bigger decode alone was shrunk again (live: decoded 1256 wide,
+// target 828x1180). When the target is exactly the engine's original size and the frame is exactly the size asked
+// for above, the target is moved to the bigger size, so no resize happens. Anything else is left untouched.
+#if __arm64e__
+#define AVS_GALLERY_FRAME_STEP 0x533a8
+static const uint8_t galleryFrameStepPrologue[16]={0x7f,0x23,0x03,0xd5,0xff,0x83,0x03,0xd1,0xfa,0x67,0x09,0xa9,0xf8,0x5f,0x0a,0xa9};
+#else
+#define AVS_GALLERY_FRAME_STEP 0x51af0
+static const uint8_t galleryFrameStepPrologue[16]={0xff,0x83,0x03,0xd1,0xfa,0x67,0x09,0xa9,0xf8,0x5f,0x0a,0xa9,0xf6,0x57,0x0b,0xa9};
+#endif
+static void *(*origGalleryFrameStep)(uint8_t *,void *,void *,void *,void *,void *,void *,void *);
+static CVImageBufferRef (*fbSampleImage)(void *);
+static void *galleryFrameStepHook(uint8_t *reader,void *a1,void *sample,void *a3,void *a4,void *a5,void *a6,void *a7){
+ uint64_t ow=atomic_load(&galleryOrigW),oh=atomic_load(&galleryOrigH),bw=atomic_load(&galleryBigW),bh=atomic_load(&galleryBigH);
+ if(reader&&sample&&bw&&bh&&fbSampleImage){
+  uint64_t *tw=(uint64_t *)(reader+0x58),*th=(uint64_t *)(reader+0x60);
+  if(*tw==ow&&*th==oh){
+   CVImageBufferRef image=fbSampleImage(sample);
+   if(image&&CFGetTypeID(image)==CVPixelBufferGetTypeID()&&CVPixelBufferGetWidth(image)==bw&&CVPixelBufferGetHeight(image)==bh){
+    int32_t rot=*(int32_t *)(reader+0x70),*rw=(int32_t *)(reader+0x68),*rh=(int32_t *)(reader+0x6c);
+    BOOL quarter=(rot==90||rot==270||rot==-90);
+    if(!quarter&&*rw==(int32_t)ow&&*rh==(int32_t)oh){*rw=(int32_t)bw;*rh=(int32_t)bh;}
+    else if(quarter&&*rw==(int32_t)oh&&*rh==(int32_t)ow){*rw=(int32_t)bh;*rh=(int32_t)bw;}
+    else goto pass;                                                         // unexpected layout: leave it alone
+    *tw=bw;*th=bh;
+   }
+  }
+ }
+pass:
+ return origGalleryFrameStep(reader,a1,sample,a3,a4,a5,a6,a7);
+}
+// The panel's zoom buttons change the zoom without going through -setCurrentZoom:, so read it after each step.
+static void (*origZoomIn)(id,SEL),(*origZoomOut)(id,SEL);
+static void storeGalleryZoom(id overlay){
+ double zoom=((double(*)(id,SEL))objc_msgSend)(overlay,sel_registerName("currentZoom"));
+ if(isfinite(zoom)&&zoom>0)atomic_store(&galleryZoom,zoom);
+}
+static void zoomInHook(id self,SEL _cmd){origZoomIn(self,_cmd);storeGalleryZoom(self);}
+static void zoomOutHook(id self,SEL _cmd){origZoomOut(self,_cmd);storeGalleryZoom(self);}
 static void installGalleryDecodeSize(const void *avsBase){
  static BOOL done;if(done||!avsBase)return;
  const uint8_t *ret=(const uint8_t *)avsBase+AVS_GALLERY_DECODER_RET;
@@ -1353,7 +1403,17 @@ static void installGalleryDecodeSize(const void *avsBase){
  Method zoom=overlay?class_getInstanceMethod(overlay,sel_registerName("setCurrentZoom:")):NULL;
  const char *zt=zoom?method_getTypeEncoding(zoom):NULL;
  if(!hookFunction||!create||!fbFormatDims||!zt||strcmp(zt,"v24@0:8d16")!=0)return;
+ const uint8_t *frameStep=(const uint8_t *)avsBase+AVS_GALLERY_FRAME_STEP;
+ fbSampleImage=(CVImageBufferRef(*)(void *))dlsym(RTLD_DEFAULT,"CMSampleBufferGetImageBuffer");
+ Method zin=class_getInstanceMethod(overlay,sel_registerName("zoomIn")),zout=class_getInstanceMethod(overlay,sel_registerName("zoomOut"));
+ Method zget=class_getInstanceMethod(overlay,sel_registerName("currentZoom"));
+ const char *zgt=zget?method_getTypeEncoding(zget):NULL;
+ // Without the frame step the bigger decode would only be shrunk again: install all of it or none of it.
+ if(memcmp(frameStep,galleryFrameStepPrologue,sizeof galleryFrameStepPrologue)!=0||!fbSampleImage||!zin||!zout||!zgt||strcmp(zgt,"d16@0:8")!=0)return;
  done=YES;
+ origZoomIn=(void(*)(id,SEL))method_setImplementation(zin,(IMP)zoomInHook);
+ origZoomOut=(void(*)(id,SEL))method_setImplementation(zout,(IMP)zoomOutHook);
+ hookFunction((void *)frameStep,(void *)galleryFrameStepHook,(void **)&origGalleryFrameStep);
  // Never touch UIKit here: this runs from the dylib initializer, before SpringBoard's UIApplication exists, and
  // +[UIScreen mainScreen] asserts there (SIGABRT -> safe mode, 4.0.103). The screen is read later on the main
  // thread; until then galleryScreenAspect is 0 and the decoder size is left exactly as the engine asked.
