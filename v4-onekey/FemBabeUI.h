@@ -1276,6 +1276,78 @@ static void installPullRateFloor(const void *avsBase){
  pullFloorAvsBase=(uint8_t *)avsBase;
  origTrackJitter=(void(*)(id,SEL,double))method_setImplementation(m,(IMP)trackJitterHook);
 }
+// Gallery decode resolution. The gallery player (AVSAssetFrameReader) creates a hardware decoder per loop and asks
+// it for frames sized to the screen at letterboxed 1x (iPhone 11: 828 wide; a 2284x3628 video came out 828x1316).
+// The preview then fills the screen (+36% on a 9:16 video) and the panel zoom enlarges it further, so the camera
+// was upscaling detail that the decoder had thrown away. Here only that one decoder (exact call site, both slices)
+// is asked for frames sized for fill x zoom instead, never above the video's own resolution and never above
+// FB_GALLERY_MAX_PIXELS (memory: the engine keeps a few of these BGRA frames buffered). Same decoder, same format,
+// same pixel path - only the output size changes. A new zoom applies when the decoder is next created (each loop).
+#define FB_GALLERY_MAX_PIXELS 2400000.0
+#define FB_GALLERY_MAX_ZOOM 2.0
+#if __arm64e__
+#define AVS_GALLERY_DECODER_RET 0x52a1c
+static const uint8_t galleryDecoderCall[12]={0x02,0x00,0x80,0xd2,0xe5,0x03,0x13,0xaa,0xf8,0x9b,0x05,0x94};
+#else
+#define AVS_GALLERY_DECODER_RET 0x5113c
+static const uint8_t galleryDecoderCall[12]={0x02,0x00,0x80,0xd2,0xe5,0x03,0x13,0xaa,0x55,0x5d,0x05,0x94};
+#endif
+typedef struct{int32_t width,height;}FBVideoDims;
+static FBVideoDims (*fbFormatDims)(const void *);
+static int32_t (*origDecoderCreate)(CFAllocatorRef,const void *,CFDictionaryRef,CFDictionaryRef,const void *,void *);
+static uintptr_t galleryDecoderReturn;
+static double galleryScreenAspect;
+static _Atomic double galleryZoom=1.0;
+static void (*origSetCurrentZoom)(id,SEL,double);
+static void setCurrentZoomHook(id self,SEL _cmd,double zoom){
+ origSetCurrentZoom(self,_cmd,zoom);
+ if(isfinite(zoom)&&zoom>0)atomic_store(&galleryZoom,zoom);
+}
+static double galleryDecodeScale(double w,double h,double nativeW,double nativeH){
+ if(!(w>=2&&h>=2&&nativeW>=2&&nativeH>=2&&galleryScreenAspect>0))return 1.0;
+ if(fabs(w/h-nativeW/nativeH)>0.02*(nativeW/nativeH)){double t=nativeW;nativeW=nativeH;nativeH=t;}   // rotated track
+ if(fabs(w/h-nativeW/nativeH)>0.02*(nativeW/nativeH))return 1.0;                                     // not a plain resize
+ double a=w/h,d=galleryScreenAspect,fill=fmax(a/d,d/a);
+ if(fill>2.0)fill=1.0;                                        // the preview fill leaves such shapes letterboxed
+ double zoom=fmin(fmax(atomic_load(&galleryZoom),1.0),FB_GALLERY_MAX_ZOOM);
+ double k=fill*zoom;
+ k=fmin(k,fmin(nativeW/w,nativeH/h));                       // never above the video's own resolution
+ k=fmin(k,sqrt(FB_GALLERY_MAX_PIXELS/(w*h)));               // memory cap
+ return k>1.02?k:1.0;
+}
+static int32_t decoderCreateHook(CFAllocatorRef allocator,const void *format,CFDictionaryRef spec,CFDictionaryRef attrs,const void *callback,void *out){
+ uintptr_t caller=(uintptr_t)ptrauth_strip(__builtin_return_address(0),ptrauth_key_return_address);
+ if(caller!=galleryDecoderReturn||!format||!attrs||!fbFormatDims)return origDecoderCreate(allocator,format,spec,attrs,callback,out);
+ NSDictionary *a=(__bridge NSDictionary *)attrs;
+ id wv=a[(__bridge NSString *)kCVPixelBufferWidthKey],hv=a[(__bridge NSString *)kCVPixelBufferHeightKey];
+ if(![wv isKindOfClass:NSNumber.class]||![hv isKindOfClass:NSNumber.class])return origDecoderCreate(allocator,format,spec,attrs,callback,out);
+ FBVideoDims dims=fbFormatDims(format);
+ double w=[wv doubleValue],h=[hv doubleValue],k=galleryDecodeScale(w,h,dims.width,dims.height);
+ if(k<=1.0)return origDecoderCreate(allocator,format,spec,attrs,callback,out);
+ NSMutableDictionary *bigger=[a mutableCopy];
+ bigger[(__bridge NSString *)kCVPixelBufferWidthKey]=@(((long)llround(w*k))&~1L);
+ bigger[(__bridge NSString *)kCVPixelBufferHeightKey]=@(((long)llround(h*k))&~1L);
+ return origDecoderCreate(allocator,format,spec,(__bridge CFDictionaryRef)bigger,callback,out);
+}
+static void installGalleryDecodeSize(const void *avsBase){
+ static BOOL done;if(done||!avsBase)return;
+ const uint8_t *ret=(const uint8_t *)avsBase+AVS_GALLERY_DECODER_RET;
+ if(memcmp(ret-sizeof galleryDecoderCall,galleryDecoderCall,sizeof galleryDecoderCall)!=0)return;   // only this exact build
+ void (*hookFunction)(void *,void *,void **)=(void(*)(void *,void *,void **))dlsym(RTLD_DEFAULT,"MSHookFunction");
+ void *create=dlsym(RTLD_DEFAULT,"VTDecompressionSessionCreate");
+ fbFormatDims=(FBVideoDims(*)(const void *))dlsym(RTLD_DEFAULT,"CMVideoFormatDescriptionGetDimensions");
+ Class overlay=NSClassFromString(@"AVSAccessibilityOverlay");
+ Method zoom=overlay?class_getInstanceMethod(overlay,sel_registerName("setCurrentZoom:")):NULL;
+ const char *zt=zoom?method_getTypeEncoding(zoom):NULL;
+ if(!hookFunction||!create||!fbFormatDims||!zt||strcmp(zt,"v24@0:8d16")!=0)return;
+ CGRect screen=UIScreen.mainScreen.nativeBounds;
+ if(screen.size.width<2||screen.size.height<2)return;
+ galleryScreenAspect=fmin(screen.size.width,screen.size.height)/fmax(screen.size.width,screen.size.height);
+ done=YES;
+ galleryDecoderReturn=(uintptr_t)ret;
+ origSetCurrentZoom=(void(*)(id,SEL,double))method_setImplementation(zoom,(IMP)setCurrentZoomHook);
+ hookFunction(create,(void *)decoderCreateHook,(void **)&origDecoderCreate);
+}
 static void install(unsigned attempt){
  installFloatingFirstFrame();
  Class c=NSClassFromString(@"AVSPresentationController");
@@ -1326,6 +1398,7 @@ static void install(unsigned attempt){
    installShutterRotationFix(avsImageBase);
    installMemoryGateTuning(avsImageBase);
    installPullRateFloor(avsImageBase);
+   installGalleryDecodeSize(avsImageBase);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
