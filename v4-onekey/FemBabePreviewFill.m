@@ -11,6 +11,7 @@
 #include "preview_fill_geometry.h"
 #include "fb_view_rect.h"
 #include <notify.h>
+#include <time.h>
 
 // ABI reconstructed from the two verified preview call sites, NOT the shutter
 // composer. Integer arguments x0..x7, the coverage pointer on stack, zoom in d0.
@@ -41,7 +42,7 @@ static const unsigned char previewCall[4] = {0x2f,0x01,0x00,0x94};
 // SpringBoard can cut a zoomed/panned photo from the full-resolution original with the same framing.
 // Only written when it changes (zoom/pan steps), never per frame.
 static void publishView(CGRect drawn, uint64_t dw, uint64_t dh, uint64_t mirror, uint64_t settings) {
-    static int token = -1; static uint64_t last;
+    static int token = -1, stampToken = -1; static uint64_t last, lastStamp;
     // Live preview frames only. At the shutter the same call draws one photo frame into a sideways 1920x1440
     // destination with settings=1 (measured live 2026-12-12: preview 828x1792 settings=0, shutter 1920x1440
     // settings=1); its region is rotated, and publishing it made the photo wider and shifted.
@@ -50,9 +51,13 @@ static void publishView(CGRect drawn, uint64_t dw, uint64_t dh, uint64_t mirror,
     if (!fb_view_visible(drawn.origin.x, drawn.origin.y, drawn.size.width, drawn.size.height,
                          (double)dw, (double)dh, (int)(mirror & 1), &r)) return;
     uint64_t v = fb_view_pack(r);
-    if (v == last) return;
     if (token < 0 && notify_register_check(FB_VIEW_NOTIFY, &token) != NOTIFY_STATUS_OK) { token = -1; return; }
-    if (notify_set_state(token, v) == NOTIFY_STATUS_OK) last = v;
+    if (v != last && notify_set_state(token, v) == NOTIFY_STATUS_OK) last = v;
+    // Freshness stamp, about once a second (not per frame): the shutter ignores a region older than 2 s.
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100000000ull;
+    if (now - lastStamp < 10) return;
+    if (stampToken < 0 && notify_register_check(FB_VIEW_STAMP_NOTIFY, &stampToken) != NOTIFY_STATUS_OK) { stampToken = -1; return; }
+    if (notify_set_state(stampToken, now) == NOTIFY_STATUS_OK) lastStamp = now;
 }
 
 static CIImage *previewFill(CIImage *image, uint64_t sw, uint64_t sh,

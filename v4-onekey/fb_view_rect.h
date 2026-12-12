@@ -10,6 +10,10 @@
 #include <stdint.h>
 
 #define FB_VIEW_NOTIFY "com.apple.avfcache.fbview"
+/* Freshness: uptime (0.1 s units) of the last live preview frame that published, refreshed about once a second.
+ * The shutter only uses the region if this is under FB_VIEW_MAX_AGE (stale region from another app/session -> no). */
+#define FB_VIEW_STAMP_NOTIFY "com.apple.avfcache.fbviewt"
+#define FB_VIEW_MAX_AGE 20
 
 typedef struct { double u0, v0, u1, v1; } FBViewRect;
 

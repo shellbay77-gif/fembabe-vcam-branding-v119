@@ -1158,8 +1158,11 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
 // preview's framing and keeps the original pixels instead of an enlarged 2 MP preview frame. Rotate/flip, no
 // published region, or no real zoom (fb_view_photo_crop) -> the normal centred photo crop, unchanged.
 static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
- static int token=-1;
+ static int token=-1,stampToken=-1;
  if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
+ if(stampToken<0&&notify_register_check(FB_VIEW_STAMP_NOTIFY,&stampToken)!=NOTIFY_STATUS_OK){stampToken=-1;return NULL;}
+ uint64_t stamp=0,now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
+ if(notify_get_state(stampToken,&stamp)!=NOTIFY_STATUS_OK||!stamp||now<stamp||now-stamp>FB_VIEW_MAX_AGE)return NULL;   // no live preview just now
  uint64_t state=0;FBViewRect r;
  if(notify_get_state(token,&state)!=NOTIFY_STATUS_OK||!fb_view_unpack(state,&r))return NULL;
  double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src),x,y,w,h;
