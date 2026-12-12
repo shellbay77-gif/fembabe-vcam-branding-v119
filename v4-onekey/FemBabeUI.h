@@ -6,6 +6,7 @@
 #include <sys/sysctl.h>
 #include <stdatomic.h>
 #include <time.h>
+#include <ptrauth.h>
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 static IMP original,originalLogin;
@@ -1215,6 +1216,66 @@ static void installMemoryGateTuning(const void *avsBase){
  done=YES;
  hookFunction((void *)target,(void *)memoryGateHook,(void **)&origMemoryGate);
 }
+// USB pull-rate ratchet. -[AVSRemoteDataProvider vcTrackServerJitter:] runs once per received frame: it smooths
+// the interval between frames arriving from the PC (ms, AVServicesd+0x28bb90), snaps it to a standard rate and
+// stores that (int fps, +0x28bb78). The pull timer is re-armed from that value right after, every frame, and the
+// PC sends at the rate the phone pulls - so the loop measures its own output. Once a slow camera session (an app
+// that lets the sensor drop to ~15-22 fps) pulled it down to 20 it stayed at 20 for the rest of the stream, even
+// with a 30 fps source and a 30 fps camera (engine: reason=camera request=20 motion=30). Only -stop reset it.
+// While the phone is cool and memory is fine, a measured rate below 30 is lifted back to 30 (and the smoothed
+// interval to 33.3 ms) right after the measurement, on the same thread, so the next pull asks for the source rate.
+// Under thermal pressure or low memory the engine's own measurement is left untouched.
+#define FB_PULL_FLOOR_FPS 30
+#define FB_PULL_FLOOR_MIN_MEMORY 12
+#if __arm64e__
+#define AVS_JITTER_IMP 0x579ac
+#define AVS_PULL_FPS 0x28bb78
+#define AVS_PULL_INTERVAL 0x28bb90
+static const uint8_t jitterPrologue[16]={0x7f,0x23,0x03,0xd5,0xe9,0x23,0xbd,0x6d,0xf4,0x4f,0x01,0xa9,0xfd,0x7b,0x02,0xa9};
+#else
+#define AVS_JITTER_IMP 0x55ff0
+#define AVS_PULL_FPS 0x27bb78
+#define AVS_PULL_INTERVAL 0x27bb90
+static const uint8_t jitterPrologue[16]={0xe9,0x23,0xbd,0x6d,0xf4,0x4f,0x01,0xa9,0xfd,0x7b,0x02,0xa9,0xfd,0x83,0x00,0x91};
+#endif
+static uint8_t *pullFloorAvsBase;
+static void (*origTrackJitter)(id,SEL,double);
+static uint64_t pullFloorCheckedAt;
+static BOOL pullFloorAllowed;
+static void trackJitterHook(id self,SEL _cmd,double now){
+ origTrackJitter(self,_cmd,now);
+ uint64_t t=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ if(!pullFloorCheckedAt||t-pullFloorCheckedAt>1000000000ull){
+  int level=100;size_t size=sizeof level;
+  BOOL memoryOK=sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)!=0||level>=FB_PULL_FLOOR_MIN_MEMORY;
+  pullFloorAllowed=memoryOK&&NSProcessInfo.processInfo.thermalState<=NSProcessInfoThermalStateFair;
+  pullFloorCheckedAt=t;
+ }
+ if(!pullFloorAllowed)return;
+ volatile int32_t *fps=(volatile int32_t *)(pullFloorAvsBase+AVS_PULL_FPS);
+ int32_t measured=*fps;
+ if(measured>0&&measured<FB_PULL_FLOOR_FPS){
+  *(volatile double *)(pullFloorAvsBase+AVS_PULL_INTERVAL)=1000.0/FB_PULL_FLOOR_FPS;
+  *fps=FB_PULL_FLOOR_FPS;
+ }
+}
+static void installPullRateFloor(const void *avsBase){
+ static BOOL done;if(done||!avsBase)return;
+ Class provider=NSClassFromString(@"AVSRemoteDataProvider");
+ Method m=provider?class_getInstanceMethod(provider,sel_registerName("vcTrackServerJitter:")):NULL;
+ const char *types=m?method_getTypeEncoding(m):NULL;
+ if(!types||strcmp(types,"v24@0:8d16")!=0)return;
+ const uint8_t *expected=(const uint8_t *)avsBase+AVS_JITTER_IMP;
+ const void *imp=(const void *)method_getImplementation(m);
+#if __arm64e__
+ imp=ptrauth_strip(imp,ptrauth_key_asia);
+#endif
+ if(imp!=(const void *)expected)return;                                        // only this exact AVServicesd build
+ if(memcmp(expected,jitterPrologue,sizeof jitterPrologue)!=0)return;
+ done=YES;
+ pullFloorAvsBase=(uint8_t *)avsBase;
+ origTrackJitter=(void(*)(id,SEL,double))method_setImplementation(m,(IMP)trackJitterHook);
+}
 static void install(unsigned attempt){
  installFloatingFirstFrame();
  Class c=NSClassFromString(@"AVSPresentationController");
@@ -1264,6 +1325,7 @@ static void install(unsigned attempt){
    Dl_info avsInfo;if(avsMethod&&!avsImageBase&&dladdr((const void*)method_getImplementation(avsMethod),&avsInfo))avsImageBase=avsInfo.dli_fbase;
    installShutterRotationFix(avsImageBase);
    installMemoryGateTuning(avsImageBase);
+   installPullRateFloor(avsImageBase);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
