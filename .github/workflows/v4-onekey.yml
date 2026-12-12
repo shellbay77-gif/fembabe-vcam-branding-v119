@@ -45,6 +45,11 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc v4-onekey/FemBabeCamFix.m -framework Foundation -framework CoreImage -framework CoreVideo -framework CoreGraphics -o FemBabeCamFix.dylib
           ldid -S FemBabeCamFix.dylib
           lipo -info FemBabeCamFix.dylib
+      - name: Compile signed daemon FPS hold
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeDaemonFPS.m -framework Foundation -o FemBabeDaemonFPS.dylib
+          ldid -S FemBabeDaemonFPS.dylib
+          lipo -info FemBabeDaemonFPS.dylib
       - name: Test preview-fill geometry on host
         run: |
           xcrun clang -Wall -Wextra -Werror tests/previewfill/test_preview_fill_geometry.c -o "$RUNNER_TEMP/pf_test"
@@ -62,3 +67,4 @@ jobs:
             OneKeyOverlay.dylib
             FemBabeCamFix.dylib
             FemBabePreviewFill.dylib
+            FemBabeDaemonFPS.dylib
