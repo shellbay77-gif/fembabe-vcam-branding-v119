@@ -60,12 +60,12 @@ int main(void) {
     double s = fb_fill_zoom(1660.0 / 1246.0, 828.0 / 1792.0);
     assert(s > 2.8 && s < 2.95);
     assert(fb_fill_zoom(1246.0 / 1660.0, 828.0 / 1792.0) == 1);        /* unrotated: PreviewFill fills it */
-    FBViewRect w = fb_prezoom_window(2.0, 0, 0, s, 1);                     /* below the fill zoom: camera only */
-    assert(near(w.u0, 0) && near(w.u1, 1));
-    w = fb_prezoom_window(2 * s, 0, 0, s, 1);                              /* twice the fill zoom: half region */
-    assert(near(w.u1 - w.u0, 0.5) && near(w.v1 - w.v0, 0.5) && near(w.u0, 0.25));
-    w = fb_prezoom_window(2 * s, 1, 0, s, 1);                              /* full pan: visible part reaches the left edge */
-    assert(near((w.u0 + w.u1) / 2 - 0.5 / (2 * s), 0));
+    FBViewRect pw = fb_prezoom_window(2.0, 0, 0, s, 1);                     /* below the fill zoom: camera only */
+    assert(near(pw.u0, 0) && near(pw.u1, 1));
+    pw = fb_prezoom_window(2 * s, 0, 0, s, 1);                              /* twice the fill zoom: half region */
+    assert(near(pw.u1 - pw.u0, 0.5) && near(pw.v1 - pw.v0, 0.5) && near(pw.u0, 0.25));
+    pw = fb_prezoom_window(2 * s, 1, 0, s, 1);                              /* full pan: visible part reaches the left edge */
+    assert(near((pw.u0 + pw.u1) / 2 - 0.5 / (2 * s), 0));
     puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose, rotation, split zoom.");
     return 0;
 }
