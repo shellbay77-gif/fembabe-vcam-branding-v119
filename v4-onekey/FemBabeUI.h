@@ -1296,18 +1296,31 @@ typedef struct{int32_t width,height;}FBVideoDims;
 static FBVideoDims (*fbFormatDims)(const void *);
 static int32_t (*origDecoderCreate)(CFAllocatorRef,const void *,CFDictionaryRef,CFDictionaryRef,const void *,void *);
 static uintptr_t galleryDecoderReturn;
-static double galleryScreenAspect;
+static _Atomic double galleryScreenAspect;
 static _Atomic double galleryZoom=1.0;
+// Main thread only, once SpringBoard's UIApplication exists (retries every 2 s for up to a minute).
+static void readGalleryScreenAspect(unsigned attempt){
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(attempt?2:5)*(int64_t)NSEC_PER_SEC),dispatch_get_main_queue(),^{
+  CGRect screen=CGRectZero;
+  @try{ if(UIApplication.sharedApplication)screen=UIScreen.mainScreen.nativeBounds; }@catch(__unused NSException *e){}
+  if(screen.size.width>=2&&screen.size.height>=2){
+   atomic_store(&galleryScreenAspect,fmin(screen.size.width,screen.size.height)/fmax(screen.size.width,screen.size.height));
+   return;
+  }
+  if(attempt<30)readGalleryScreenAspect(attempt+1);
+ });
+}
 static void (*origSetCurrentZoom)(id,SEL,double);
 static void setCurrentZoomHook(id self,SEL _cmd,double zoom){
  origSetCurrentZoom(self,_cmd,zoom);
  if(isfinite(zoom)&&zoom>0)atomic_store(&galleryZoom,zoom);
 }
 static double galleryDecodeScale(double w,double h,double nativeW,double nativeH){
- if(!(w>=2&&h>=2&&nativeW>=2&&nativeH>=2&&galleryScreenAspect>0))return 1.0;
+ double d=atomic_load(&galleryScreenAspect);
+ if(!(w>=2&&h>=2&&nativeW>=2&&nativeH>=2&&d>0))return 1.0;
  if(fabs(w/h-nativeW/nativeH)>0.02*(nativeW/nativeH)){double t=nativeW;nativeW=nativeH;nativeH=t;}   // rotated track
  if(fabs(w/h-nativeW/nativeH)>0.02*(nativeW/nativeH))return 1.0;                                     // not a plain resize
- double a=w/h,d=galleryScreenAspect,fill=fmax(a/d,d/a);
+ double a=w/h,fill=fmax(a/d,d/a);
  if(fill>2.0)fill=1.0;                                        // the preview fill leaves such shapes letterboxed
  double zoom=fmin(fmax(atomic_load(&galleryZoom),1.0),FB_GALLERY_MAX_ZOOM);
  double k=fill*zoom;
@@ -1340,10 +1353,11 @@ static void installGalleryDecodeSize(const void *avsBase){
  Method zoom=overlay?class_getInstanceMethod(overlay,sel_registerName("setCurrentZoom:")):NULL;
  const char *zt=zoom?method_getTypeEncoding(zoom):NULL;
  if(!hookFunction||!create||!fbFormatDims||!zt||strcmp(zt,"v24@0:8d16")!=0)return;
- CGRect screen=UIScreen.mainScreen.nativeBounds;
- if(screen.size.width<2||screen.size.height<2)return;
- galleryScreenAspect=fmin(screen.size.width,screen.size.height)/fmax(screen.size.width,screen.size.height);
  done=YES;
+ // Never touch UIKit here: this runs from the dylib initializer, before SpringBoard's UIApplication exists, and
+ // +[UIScreen mainScreen] asserts there (SIGABRT -> safe mode, 4.0.103). The screen is read later on the main
+ // thread; until then galleryScreenAspect is 0 and the decoder size is left exactly as the engine asked.
+ readGalleryScreenAspect(0);
  galleryDecoderReturn=(uintptr_t)ret;
  origSetCurrentZoom=(void(*)(id,SEL,double))method_setImplementation(zoom,(IMP)setCurrentZoomHook);
  hookFunction(create,(void *)decoderCreateHook,(void **)&origDecoderCreate);
