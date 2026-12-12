@@ -1099,9 +1099,13 @@ static BOOL renderAndWait(CIContext *context,CIImage *image,CVPixelBufferRef dst
   CIRenderTask *task=[context startTaskToRender:image fromRect:bounds toDestination:destination atPoint:CGPointZero error:&error];
   if(task&&[task waitUntilCompletedAndReturnError:&error])done=YES;
  }
- if(!done)[context render:image toCVPixelBuffer:dst bounds:bounds colorSpace:nil];
- // Belt and braces: a CPU lock/unlock also waits for any pending GPU writes to the IOSurface.
- if(CVPixelBufferLockBaseAddress(dst,kCVPixelBufferLock_ReadOnly)==kCVReturnSuccess)CVPixelBufferUnlockBaseAddress(dst,kCVPixelBufferLock_ReadOnly);
+ // The documented completion wait is the success path. Only if the task API is unavailable or fails is the
+ // synchronous render used, and then the frame counts as finished only if a CPU lock (which waits for pending GPU
+ // writes to the IOSurface) also succeeds. Anything else reports failure, and the caller serves the normal photo.
+ if(done)return YES;
+ @try{[context render:image toCVPixelBuffer:dst bounds:bounds colorSpace:nil];}@catch(__unused NSException *e){return NO;}
+ if(CVPixelBufferLockBaseAddress(dst,kCVPixelBufferLock_ReadOnly)!=kCVReturnSuccess)return NO;
+ CVPixelBufferUnlockBaseAddress(dst,kCVPixelBufferLock_ReadOnly);
  return YES;
 }
 static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
@@ -1118,7 +1122,7 @@ static CVPixelBufferRef squareCanvasCopy(CVPixelBufferRef src){
   CIImage *black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:CGRectMake(0,0,side,side)];
   CGFloat dx=floor((side-w)/2.0),dy=floor((side-h)/2.0);
   CIImage *placed=[[image imageByApplyingTransform:CGAffineTransformMakeTranslation(dx,dy)] imageByCompositingOverImage:black];
-  renderAndWait(context,placed,dst,CGRectMake(0,0,side,side));
+  if(!renderAndWait(context,placed,dst,CGRectMake(0,0,side,side))){CVPixelBufferRelease(dst);return NULL;}
  }
  CVBufferPropagateAttachments(src,dst);
  return dst;
@@ -1165,7 +1169,7 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
   if(!image){CVPixelBufferRelease(dst);return NULL;}
   CGFloat dx=floor((w-outW)/2.0),dy=floor((h-outH)/2.0);
   CIImage *cut=[[image imageByCroppingToRect:CGRectMake(dx,dy,outW,outH)] imageByApplyingTransform:CGAffineTransformMakeTranslation(-dx,-dy)];
-  renderAndWait(context,cut,dst,CGRectMake(0,0,outW,outH));
+  if(!renderAndWait(context,cut,dst,CGRectMake(0,0,outW,outH))){CVPixelBufferRelease(dst);return NULL;}
  }
  CVBufferPropagateAttachments(src,dst);
  return dst;
@@ -1194,7 +1198,7 @@ static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
   CIImage *image=[CIImage imageWithCVPixelBuffer:src];
   if(!image){CVPixelBufferRelease(dst);return NULL;}
   CIImage *cut=[[image imageByCroppingToRect:CGRectMake(x,y,w,h)] imageByApplyingTransform:CGAffineTransformMakeTranslation(-x,-y)];
-  renderAndWait(context,cut,dst,CGRectMake(0,0,w,h));
+  if(!renderAndWait(context,cut,dst,CGRectMake(0,0,w,h))){CVPixelBufferRelease(dst);return NULL;}
  }
  CVBufferPropagateAttachments(src,dst);
  return dst;
