@@ -37,7 +37,7 @@ jobs:
           "$RUNNER_TEMP/keytest"
       - name: Compile signed arm64e companion
         run: |
-          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework Security v4-onekey/OneKeyOverlay.m -o OneKeyOverlay.dylib
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface -framework Security v4-onekey/OneKeyOverlay.m -o OneKeyOverlay.dylib
           ldid -S OneKeyOverlay.dylib
           lipo -info OneKeyOverlay.dylib
       - name: Compile signed arm64e camera fix

@@ -17,6 +17,23 @@
 
 typedef struct { double u0, v0, u1, v1; } FBViewRect;
 
+/* Compose: r is a region of a frame that itself shows region outer of the original (all fractions, CI coords). */
+static inline FBViewRect fb_view_compose(FBViewRect outer, FBViewRect r) {
+    double w = outer.u1 - outer.u0, h = outer.v1 - outer.v0;
+    FBViewRect o = { outer.u0 + r.u0 * w, outer.v0 + r.v0 * h, outer.u0 + r.u1 * w, outer.v0 + r.v1 * h };
+    return o;
+}
+
+/* Region of the source shown at panel zoom z (>= 1) and pan (px, py in -1..1). Positive pan moves the picture
+ * right/up (the region moves left/down), the direction the camera daemon's own pan used. Pan +-1 reaches the edge. */
+static inline FBViewRect fb_prezoom_region(double z, double px, double py) {
+    FBViewRect r = { 0, 0, 1, 1 };
+    if (!(z > 1.0) || !isfinite(z)) return r;
+    double w = 1.0 / z, cx = 0.5 - fmax(-1, fmin(1, px)) * (1 - w) * 0.5, cy = 0.5 - fmax(-1, fmin(1, py)) * (1 - w) * 0.5;
+    r.u0 = cx - w * 0.5; r.u1 = cx + w * 0.5; r.v0 = cy - w * 0.5; r.v1 = cy + w * 0.5;
+    return r;
+}
+
 static inline uint16_t fb_view_q(double f) {
     if (!(f > 0)) return 0;
     if (f >= 1) return 65535;

@@ -11,6 +11,7 @@
 #include "fb_view_rect.h"
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
+#import <IOSurface/IOSurfaceRef.h>
 static IMP original,originalLogin;
 static IMP originalExpired;
 static char busyKey, inputKey, themeQueuedKey, themeRefreshingKey;
@@ -1179,6 +1180,9 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
 // from the full-resolution frame the shutter is served (12 MP for a 12 MP gallery photo), so the photo matches the
 // preview's framing and keeps the original pixels instead of an enlarged 2 MP preview frame. Rotate/flip, no
 // published region, or no real zoom (fb_view_photo_crop) -> the normal centred photo crop, unchanged.
+// Region of the original shown in the last frame sent to the camera, when that frame was pre-zoomed (see the
+// crop-first section below); 0 = the last frame was not pre-zoomed. Stamp in 0.1 s uptime units.
+static _Atomic uint64_t servedPrezoomRegion,servedPrezoomAt;
 static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
  static int token=-1,stampToken=-1;
  if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
@@ -1187,6 +1191,10 @@ static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
  if(notify_get_state(stampToken,&stamp)!=NOTIFY_STATUS_OK||!stamp||now<stamp||now-stamp>FB_VIEW_MAX_AGE)return NULL;   // no live preview just now
  uint64_t state=0;FBViewRect r;
  if(notify_get_state(token,&state)!=NOTIFY_STATUS_OK||!fb_view_unpack(state,&r))return NULL;
+ // The preview frame may itself be a pre-zoomed region of the original: compose, but only with a fresh record of
+ // what was actually sent (never stale metadata).
+ FBViewRect outer;uint64_t pz=atomic_load(&servedPrezoomRegion),pzAt=atomic_load(&servedPrezoomAt);
+ if(pz&&pzAt&&now>=pzAt&&now-pzAt<=10&&fb_view_unpack(pz,&outer))r=fb_view_compose(outer,r);
  double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src),x,y,w,h;
  if(!fb_view_photo_crop(r,W,H,aspect,&x,&y,&w,&h))return NULL;
  CVPixelBufferRef dst=NULL;
@@ -1208,6 +1216,180 @@ static BOOL galleryFlipped(void){
  if(!owner||![owner respondsToSelector:sel_registerName("flipHEnabled")])return YES;   // unknown -> don't zoom-crop
  return ((BOOL(*)(id,SEL))objc_msgSend)(owner,sel_registerName("flipHEnabled"));
 }
+// ---- Crop-first gallery preview (step 1 prototype: still photos, zoom >= 1, pan; no rotation/flip) ----
+// Verified path (AVServicesd arm64e offsets; arm64 in brackets):
+//  * The serve routine (0xa5060 [0xa13d4]) shrinks the source frame to <= 2,073,600 px with Core Image:
+//    +imageWithCVPixelBuffer: (returns to 0xa5520 [0xa1890]) -> scale -> -render:toCVPixelBuffer: (returns to
+//    0xa557c [0xa18ec]), then the slot writer (0xa750c [0xa37f0]) copies the result into the shared frame slot and
+//    stores that frame's transform in the slot header from the helper 0xa6a84 [0xa2d88] (zoom, pan x, pan y,
+//    rotation, flip, packed).
+//  * VCCamGraph's slot reader (0x7af0) applies the header transform of each frame to that frame (packed value at
+//    +0x60 if non-zero, else the zoom/pan floats). So the transform travels with the frame.
+// Here, for a still photo (the engine draws it once and keeps re-sending the cached shrunk frame) with zoom >= 1 and
+// no rotation/flip, the zoom/pan is applied in that Core Image step instead - Core Image samples the full-resolution
+// source once, into the same frame size - and THAT frame's header gets zoom 1 / pan 0 (rotation and flip kept). Every
+// frame carries its own record (source + transform) as a buffer attachment; the slot-write hook re-draws a cached
+// still frame when the transform changed, restores it when the transform becomes unsupported, and only overrides the
+// header of frames that really are pre-zoomed. Video (frequent redraws), USB (no shrink), rotation, flip and zoom < 1
+// keep the engine's own path on both sides.
+#if __arm64e__
+#define AVS_SERVE_SOURCE_RET 0xa5520
+#define AVS_SERVE_RENDER_RET 0xa557c
+#define AVS_SLOT_WRITE 0xa750c
+#define AVS_HEADER_VALUES 0xa6a84
+static const uint8_t serveSourceCall[16]={0x48,0x0e,0x00,0xb0,0x00,0x6d,0x44,0xf9,0xe2,0x03,0x14,0xaa,0xf1,0x6b,0x04,0x94};
+static const uint8_t serveRenderCall[16]={0x40,0x73,0x42,0xf9,0x83,0xb3,0x42,0xf9,0xe2,0x03,0x17,0xaa,0xea,0x79,0x04,0x94};
+static const uint8_t slotWriteStart[16]={0xa0,0x0f,0x00,0xb4,0x7f,0x23,0x03,0xd5,0xff,0x03,0x04,0xd1,0xeb,0x2b,0x08,0x6d};
+static const uint8_t headerValuesStart[16]={0x7f,0x23,0x03,0xd5,0xff,0x83,0x02,0xd1,0xe9,0x23,0x03,0x6d,0xfc,0x6f,0x04,0xa9};
+#else
+#define AVS_SERVE_SOURCE_RET 0xa1890
+#define AVS_SERVE_RENDER_RET 0xa18ec
+#define AVS_SLOT_WRITE 0xa37f0
+#define AVS_HEADER_VALUES 0xa2d88
+static const uint8_t serveSourceCall[16]={0xe8,0x0d,0x00,0xb0,0x00,0x6d,0x44,0xf9,0xe2,0x03,0x14,0xaa,0x55,0x35,0x04,0x94};
+static const uint8_t serveRenderCall[16]={0x40,0x73,0x42,0xf9,0x83,0xb3,0x42,0xf9,0xe2,0x03,0x17,0xaa,0x4e,0x43,0x04,0x94};
+static const uint8_t slotWriteStart[16]={0x00,0x10,0x00,0xb4,0xff,0x03,0x04,0xd1,0xeb,0x2b,0x08,0x6d,0xe9,0x23,0x09,0x6d};
+static const uint8_t headerValuesStart[16]={0xff,0x83,0x02,0xd1,0xe9,0x23,0x03,0x6d,0xfc,0x6f,0x04,0xa9,0xfa,0x67,0x05,0xa9};
+#endif
+#define FB_PREZOOM_MIN_SOURCE_PIXELS 2100000.0   // only sources the engine actually shrinks (USB 720x1280 never is)
+static uintptr_t serveSourceReturn,serveRenderReturn;
+static IMP origImageWithPixelBuffer,origRender2;
+static __thread CVPixelBufferRef serveSource;          // source of the frame being served on this thread
+static __thread int overrideHeaderTransform;           // the frame being written is pre-zoomed
+static void *(*origSlotWrite)(CVPixelBufferRef,uint64_t);
+static void *(*origHeaderValues)(float *,float *,float *,int *,int *,uint64_t *);
+static __strong CIContext *engineContext;              // the engine's own context (same colour handling)
+static CFStringRef const kFBPrezoomTag=CFSTR("com.fembabe.prezoom");          // NSData FBPrezoomRecord
+static CFStringRef const kFBPrezoomSource=CFSTR("com.fembabe.prezoom.source"); // full-resolution source buffer
+typedef struct{double z,px,py;uint32_t prezoomed;uint32_t sourceID;}FBPrezoomRecord;
+static uint64_t recentRenderAt[4];static unsigned recentRenderIndex;
+static BOOL looksLikeVideo(uint64_t now){            // 4 shrink renders within 1 s = moving video, not a still
+ recentRenderAt[recentRenderIndex++&3]=now;
+ uint64_t oldest=recentRenderAt[recentRenderIndex&3];
+ return oldest&&now-oldest<1000000000ull;
+}
+static BOOL currentPrezoom(double *z,double *px,double *py){   // supported transform? (zoom >= 1, no rotation/flip)
+ id owner=rotationOwner;
+ if(!owner||galleryRotation()!=0||galleryFlipped())return NO;
+ *z=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentZoom"));
+ *px=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentPanX"));
+ *py=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentPanY"));
+ return isfinite(*z)&&isfinite(*px)&&isfinite(*py)&&*z>=1.0&&*z<=5.0;
+}
+static uint32_t surfaceID(CVPixelBufferRef b){IOSurfaceRef s=b?CVPixelBufferGetIOSurface(b):NULL;return s?IOSurfaceGetID(s):0;}
+// The engine's graph for a frame: the source scaled to the frame buffer, plus our zoom/pan (identity when z == 1).
+static CIImage *prezoomImage(CIImage *engineImage,double z,double px,double py,FBViewRect *outRegion){
+ CGRect e=engineImage.extent;
+ FBViewRect r=fb_prezoom_region(z,px,py);
+ if(outRegion)*outRegion=r;
+ if(!(z>1.0001))return engineImage;
+ double W=e.size.width,H=e.size.height;
+ CGAffineTransform t=CGAffineTransformMakeTranslation(-(e.origin.x+r.u0*W),-(e.origin.y+r.v0*H));
+ t=CGAffineTransformConcat(t,CGAffineTransformMakeScale(z,z));
+ t=CGAffineTransformConcat(t,CGAffineTransformMakeTranslation(e.origin.x,e.origin.y));
+ return [[engineImage imageByApplyingTransform:t] imageByCroppingToRect:e];
+}
+static void tagFrame(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,BOOL prezoomed){
+ FBPrezoomRecord rec={z,px,py,prezoomed?1u:0u,surfaceID(source)};
+ CVBufferSetAttachment(frame,kFBPrezoomTag,(__bridge CFDataRef)[NSData dataWithBytes:&rec length:sizeof rec],kCVAttachmentMode_ShouldNotPropagate);
+ CVBufferSetAttachment(frame,kFBPrezoomSource,source,kCVAttachmentMode_ShouldNotPropagate);
+}
+static void untagFrame(CVPixelBufferRef frame){
+ CVBufferRemoveAttachment(frame,kFBPrezoomTag);CVBufferRemoveAttachment(frame,kFBPrezoomSource);
+}
+static id imageWithPixelBufferHook(id self,SEL _cmd,CVPixelBufferRef buffer){
+ uintptr_t caller=(uintptr_t)ptrauth_strip(__builtin_return_address(0),ptrauth_key_return_address);
+ if(caller==serveSourceReturn)serveSource=buffer;
+ return ((id(*)(id,SEL,CVPixelBufferRef))origImageWithPixelBuffer)(self,_cmd,buffer);
+}
+static void render2Hook(CIContext *self,SEL _cmd,CIImage *image,CVPixelBufferRef frame){
+ uintptr_t caller=(uintptr_t)ptrauth_strip(__builtin_return_address(0),ptrauth_key_return_address);
+ CVPixelBufferRef source=serveSource;
+ if(caller!=serveRenderReturn||!image||!frame||!source){((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
+ serveSource=NULL;
+ engineContext=self;
+ double z=1,px=0,py=0;
+ BOOL still=!looksLikeVideo(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+ BOOL big=(double)CVPixelBufferGetWidth(source)*(double)CVPixelBufferGetHeight(source)>=FB_PREZOOM_MIN_SOURCE_PIXELS;
+ if(!still||!big){untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
+ BOOL supported=currentPrezoom(&z,&px,&py);
+ BOOL prezoomed=supported&&z>1.0001;
+ CIImage *drawn=prezoomed?prezoomImage(image,z,px,py,NULL):image;
+ if(!drawn){drawn=image;prezoomed=NO;}
+ ((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,drawn,frame);
+ tagFrame(frame,source,prezoomed?z:1,prezoomed?px:0,prezoomed?py:0,prezoomed);   // still frame: remember its source
+}
+// Re-draw a cached still frame for the current transform (or back to plain when unsupported). NO on any failure.
+static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,BOOL prezoom){
+ CIContext *context=engineContext;
+ if(!context||!source)return NO;
+ BOOL ok=NO;
+ @autoreleasepool{
+  CIImage *src=[CIImage imageWithCVPixelBuffer:source];
+  double sw=CVPixelBufferGetWidth(source),fw=CVPixelBufferGetWidth(frame),fh=CVPixelBufferGetHeight(frame);
+  if(src&&sw>0){
+   CIImage *engineImage=[src imageByApplyingTransform:CGAffineTransformMakeScale(fw/sw,fw/sw)];
+   CIImage *drawn=prezoom?prezoomImage(engineImage,z,px,py,NULL):engineImage;
+   if(drawn)ok=renderAndWait(context,drawn,frame,CGRectMake(0,0,fw,fh));
+  }
+ }
+ return ok;
+}
+static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
+ BOOL prezoomed=NO;FBViewRect region={0,0,1,1};
+ CFDataRef tag=frame?(CFDataRef)CVBufferGetAttachment(frame,kFBPrezoomTag,NULL):NULL;
+ if(tag&&CFGetTypeID(tag)==CFDataGetTypeID()&&CFDataGetLength(tag)==sizeof(FBPrezoomRecord)){
+  FBPrezoomRecord rec;memcpy(&rec,CFDataGetBytePtr(tag),sizeof rec);
+  CVPixelBufferRef source=(CVPixelBufferRef)CVBufferGetAttachment(frame,kFBPrezoomSource,NULL);
+  double z=1,px=0,py=0;
+  BOOL supported=currentPrezoom(&z,&px,&py);
+  BOOL want=supported&&z>1.0001;
+  BOOL same=want==(rec.prezoomed!=0)&&(!want||(fabs(z-rec.z)<1e-6&&fabs(px-rec.px)<1e-6&&fabs(py-rec.py)<1e-6));
+  if(!same&&source&&surfaceID(source)==rec.sourceID&&redrawStill(frame,source,z,px,py,want)){
+   tagFrame(frame,source,want?z:1,want?px:0,want?py:0,want);
+   rec.prezoomed=want;rec.z=z;rec.px=px;rec.py=py;
+  }
+  // Whatever the pixels hold now decides the header: pre-zoomed pixels always get an identity zoom/pan header
+  // (even if a redraw failed), plain pixels keep the engine's transform. Never a mismatch.
+  prezoomed=rec.prezoomed!=0;
+  if(prezoomed)region=fb_prezoom_region(rec.z,rec.px,rec.py);
+ }
+ uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
+ atomic_store(&servedPrezoomRegion,prezoomed?fb_view_pack(region):0);atomic_store(&servedPrezoomAt,now);
+ overrideHeaderTransform=prezoomed;
+ void *result=origSlotWrite(frame,seq);
+ overrideHeaderTransform=0;
+ return result;
+}
+static void *headerValuesHook(float *zoom,float *panX,float *panY,int *rotation,int *flip,uint64_t *packed){
+ void *result=origHeaderValues(zoom,panX,panY,rotation,flip,packed);
+ if(overrideHeaderTransform){             // this frame's pixels already carry the zoom/pan
+  if(zoom)*zoom=1.0f;
+  if(panX)*panX=0.0f;
+  if(panY)*panY=0.0f;
+  if(packed)*packed=0;                    // reader then uses the floats (zoom/pan identity, rotation/flip kept)
+ }
+ return result;
+}
+static void installCropFirstPreview(const void *avsBase){
+ static BOOL done;if(done||!avsBase||!shutterAvsBase)return;     // needs the shutter hooks (rotation owner)
+ const uint8_t *b=(const uint8_t *)avsBase;
+ if(memcmp(b+AVS_SERVE_SOURCE_RET-16,serveSourceCall,16)||memcmp(b+AVS_SERVE_RENDER_RET-16,serveRenderCall,16)||
+    memcmp(b+AVS_SLOT_WRITE,slotWriteStart,16)||memcmp(b+AVS_HEADER_VALUES,headerValuesStart,16))return;   // exact build only
+ void (*hookFunction)(void *,void *,void **)=(void(*)(void *,void *,void **))dlsym(RTLD_DEFAULT,"MSHookFunction");
+ Method src=class_getClassMethod(CIImage.class,@selector(imageWithCVPixelBuffer:));
+ Method rnd=class_getInstanceMethod(CIContext.class,@selector(render:toCVPixelBuffer:));
+ Class overlay=NSClassFromString(@"AVSAccessibilityOverlay");
+ if(!hookFunction||!src||!rnd||!overlay||!class_getInstanceMethod(overlay,sel_registerName("currentPanX"))||!class_getInstanceMethod(overlay,sel_registerName("currentPanY")))return;
+ done=YES;
+ serveSourceReturn=(uintptr_t)(b+AVS_SERVE_SOURCE_RET);serveRenderReturn=(uintptr_t)(b+AVS_SERVE_RENDER_RET);
+ // Order: the header and slot hooks first (they only act on tagged frames), the tagging render hook last.
+ hookFunction((void *)(b+AVS_HEADER_VALUES),(void *)headerValuesHook,(void **)&origHeaderValues);
+ hookFunction((void *)(b+AVS_SLOT_WRITE),(void *)slotWriteHook,(void **)&origSlotWrite);
+ origImageWithPixelBuffer=method_setImplementation(src,(IMP)imageWithPixelBufferHook);
+ origRender2=method_setImplementation(rnd,(IMP)render2Hook);
+}
+// ---- end crop-first ----
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
@@ -1448,6 +1630,7 @@ pass:
 // The panel's zoom buttons change the zoom without going through -setCurrentZoom:, so read it after each step.
 static void (*origZoomIn)(id,SEL),(*origZoomOut)(id,SEL);
 static void storeGalleryZoom(id overlay){
+ rotationOwner=overlay;   // the crop-first preview reads zoom/pan/rotation/flip from this overlay
  double zoom=((double(*)(id,SEL))objc_msgSend)(overlay,sel_registerName("currentZoom"));
  if(isfinite(zoom)&&zoom>0)atomic_store(&galleryZoom,zoom);
 }
@@ -1534,6 +1717,7 @@ static void install(unsigned attempt){
    installMemoryGateTuning(avsImageBase);
    installPullRateFloor(avsImageBase);
    installGalleryDecodeSize(avsImageBase);
+   installCropFirstPreview(avsImageBase);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);

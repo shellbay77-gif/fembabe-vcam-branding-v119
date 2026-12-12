@@ -31,6 +31,15 @@ int main(void) {
     /* invalid input */
     assert(!fb_view_visible(NAN, 0, 10, 10, 10, 10, 0, &r));
     assert(!fb_view_unpack(0, &r) && !fb_view_unpack(1, &r));
-    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback.");
+    /* crop-first region: zoom 2 centred -> middle half; pan right moves the region left, clamped at the edge */
+    FBViewRect z = fb_prezoom_region(2, 0, 0);
+    assert(near(z.u0, 0.25) && near(z.u1, 0.75) && near(z.v0, 0.25) && near(z.v1, 0.75));
+    z = fb_prezoom_region(2, 1, 0);   assert(near(z.u0, 0) && near(z.u1, 0.5));
+    z = fb_prezoom_region(2, -5, 0);  assert(near(z.u0, 0.5) && near(z.u1, 1));
+    z = fb_prezoom_region(1, 0.3, 0.3); assert(near(z.u0, 0) && near(z.u1, 1));
+    FBViewRect inner = { 0.25, 0.25, 0.75, 0.75 };
+    FBViewRect c = fb_view_compose(fb_prezoom_region(2, 0, 0), inner);
+    assert(near(c.u0, 0.375) && near(c.u1, 0.625) && near(c.v0, 0.375) && near(c.v1, 0.625));
+    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose.");
     return 0;
 }
