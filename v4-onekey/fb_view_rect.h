@@ -26,33 +26,6 @@ static inline FBViewRect fb_view_compose(FBViewRect outer, FBViewRect r) {
     return o;
 }
 
-/* Camera "fill zoom" for a frame whose displayed shape (after rotation) is frameAspect (w/h) in a destination of
- * dstAspect: the zoom at which the letterboxed picture just covers the destination. 1 when PreviewFill already
- * fills it (factor <= 2, PreviewFill's own rule) or when it cannot be known. */
-static inline double fb_fill_zoom(double frameAspect, double dstAspect) {
-    if (!(frameAspect > 0) || !(dstAspect > 0)) return 1;
-    double s = fmax(frameAspect / dstAspect, dstAspect / frameAspect);
-    return (isfinite(s) && s > 2.0) ? s : 1;
-}
-
-/* Region of the displayed frame drawn into a pre-zoomed frame at panel zoom z when the camera itself still zooms by
- * cameraZoom (the fill zoom, so the picture covers the screen like before; 1 = no camera zoom). The camera shows the
- * centre 1/cameraZoom of the frame, so the region is s/z wide and tall (s = cameraZoom) and its visible centre part
- * (1/z wide) is panned across the whole picture; the region may overhang the picture edges outside that visible
- * part. Pan as fb_prezoom_region (screen space, +-1 reaches the edge). */
-static inline FBViewRect fb_prezoom_window(double z, double px, double py, double cameraZoom, int wide) {
-    if (!(cameraZoom > 1)) return fb_prezoom_region(z, px, py);
-    FBViewRect r = { 0, 0, 1, 1 };
-    if (!(z > cameraZoom) || !isfinite(z)) return r;
-    /* wide: the picture is wider than the screen, so the camera trims the sides (only the centre 1/z of the width
-     * shows) and the whole height of the region shows; otherwise top/bottom are trimmed. */
-    double w = cameraZoom / z, vis = 1.0 / z;
-    double cx = 0.5 - fmax(-1, fmin(1, px)) * (1 - (wide ? vis : w)) * 0.5;
-    double cy = 0.5 - fmax(-1, fmin(1, py)) * (1 - (wide ? w : vis)) * 0.5;
-    r.u0 = cx - w * 0.5; r.u1 = cx + w * 0.5; r.v0 = cy - w * 0.5; r.v1 = cy + w * 0.5;
-    return r;
-}
-
 /* Map a region of the DISPLAYED (rotated) frame back to the unrotated source frame. rotation is clockwise degrees
  * (0/90/180/270; the engine's "rotate clockwise" = 90, measured with a chart). CI coordinates (v up) both sides. */
 static inline FBViewRect fb_region_from_display(FBViewRect d, int rotation) {
@@ -83,6 +56,34 @@ static inline FBViewRect fb_prezoom_region(double z, double px, double py) {
     r.u0 = cx - w * 0.5; r.u1 = cx + w * 0.5; r.v0 = cy - w * 0.5; r.v1 = cy + w * 0.5;
     return r;
 }
+
+/* Camera "fill zoom" for a frame whose displayed shape (after rotation) is frameAspect (w/h) in a destination of
+ * dstAspect: the zoom at which the letterboxed picture just covers the destination. 1 when PreviewFill already
+ * fills it (factor <= 2, PreviewFill's own rule) or when it cannot be known. */
+static inline double fb_fill_zoom(double frameAspect, double dstAspect) {
+    if (!(frameAspect > 0) || !(dstAspect > 0)) return 1;
+    double s = fmax(frameAspect / dstAspect, dstAspect / frameAspect);
+    return (isfinite(s) && s > 2.0) ? s : 1;
+}
+
+/* Region of the displayed frame drawn into a pre-zoomed frame at panel zoom z when the camera itself still zooms by
+ * cameraZoom (the fill zoom, so the picture covers the screen like before; 1 = no camera zoom). The camera shows the
+ * centre 1/cameraZoom of the frame, so the region is s/z wide and tall (s = cameraZoom) and its visible centre part
+ * (1/z wide) is panned across the whole picture; the region may overhang the picture edges outside that visible
+ * part. Pan as fb_prezoom_region (screen space, +-1 reaches the edge). */
+static inline FBViewRect fb_prezoom_window(double z, double px, double py, double cameraZoom, int wide) {
+    if (!(cameraZoom > 1)) return fb_prezoom_region(z, px, py);
+    FBViewRect r = { 0, 0, 1, 1 };
+    if (!(z > cameraZoom) || !isfinite(z)) return r;
+    /* wide: the picture is wider than the screen, so the camera trims the sides (only the centre 1/z of the width
+     * shows) and the whole height of the region shows; otherwise top/bottom are trimmed. */
+    double w = cameraZoom / z, vis = 1.0 / z;
+    double cx = 0.5 - fmax(-1, fmin(1, px)) * (1 - (wide ? vis : w)) * 0.5;
+    double cy = 0.5 - fmax(-1, fmin(1, py)) * (1 - (wide ? w : vis)) * 0.5;
+    r.u0 = cx - w * 0.5; r.u1 = cx + w * 0.5; r.v0 = cy - w * 0.5; r.v1 = cy + w * 0.5;
+    return r;
+}
+
 
 static inline uint16_t fb_view_q(double f) {
     if (!(f > 0)) return 0;
