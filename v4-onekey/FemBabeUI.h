@@ -1689,7 +1689,15 @@ static double galleryDecodeScale(double w,double h,double nativeW,double nativeH
  if(fabs(w/h-nativeW/nativeH)>0.02*(nativeW/nativeH))return 1.0;                                     // not a plain resize
  double a=w/h,fill=fmax(a/d,d/a);
  if(fill>2.0)fill=1.0;                                        // the preview fill leaves such shapes letterboxed
- double zoom=fmin(fmax(atomic_load(&galleryZoom),1.0),FB_GALLERY_MAX_ZOOM);
+ // Live panel zoom (every control: buttons, reset, link); the stored value from the zoom-button hooks is only a
+ // fallback - it missed changes made by other controls, so the zoomed decode tier stayed on after zooming out.
+ double live=atomic_load(&galleryZoom);
+ id owner=rotationOwner;
+ if(owner&&[owner respondsToSelector:sel_registerName("currentZoom")]){
+  double z=((double(*)(id,SEL))objc_msgSend)(owner,sel_registerName("currentZoom"));
+  if(isfinite(z)&&z>0)live=z;
+ }
+ double zoom=fmin(fmax(live,1.0),FB_GALLERY_MAX_ZOOM);
  double k=fill*zoom;
  k=fmin(k,fmin(nativeW/w,nativeH/h));                       // never above the video's own resolution
  // Zoomed tier (video crop-first test): with the zoom now cut from the decoded frame before the ~2 MP handoff, a
@@ -1698,7 +1706,7 @@ static double galleryDecodeScale(double w,double h,double nativeW,double nativeH
  // (each loop), so zoom taps never rebuild it.
  double cap=FB_GALLERY_MAX_PIXELS;
  int level=0;size_t size=sizeof level;
- if(atomic_load(&galleryZoom)>1.3&&sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)==0&&level>=15)cap=FB_GALLERY_ZOOMED_MAX_PIXELS;
+ if(live>1.3&&sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)==0&&level>=15)cap=FB_GALLERY_ZOOMED_MAX_PIXELS;
  k=fmin(k,sqrt(cap/(w*h)));                                  // memory cap
  return k>1.02?k:1.0;
 }
