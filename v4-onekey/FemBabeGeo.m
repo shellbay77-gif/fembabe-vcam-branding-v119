@@ -11,9 +11,12 @@
 // (+[CLSimulationControllerAdapter getSilo] → [CLDispatchSilo sync:block]) so work is serialized with locationd's
 // own location pipeline — the thing the Frida hack got wrong (off-silo calls were ignored, on-silo ObjC.Block crashed).
 //
-// Data path (unchanged from v1):
-//   /var/tmp/com.apple.avfcache/{cache,prefs}.plist  keys  _avc<fnv1a32("gpsLat")> / _avc<fnv1a32("gpsLng")>
-//   notify  com.apple.avsd.gps   (posted on every coordinate change -> re-read)
+// Data path (v2.1): locationd's sandbox DENIES /var/tmp/com.apple.avfcache (open() -> EPERM; confirmed live
+// 2026-12-13), so the coordinate file can't be read here. FemBabeGeoBridge (in SpringBoard, which can read it)
+// republishes the coordinate as notify(3) STATE - not gated by the file sandbox - on three keys we read:
+//   com.fembabe.gps.lat / com.fembabe.gps.lng  - the double's 64-bit pattern
+//   com.fembabe.gps.valid - 1 = usable coordinate set, 0 = off
+//   com.fembabe.gps.upd   - posted by the bridge after it updates the state, so we re-read immediately
 //
 // Safety:
 //  - Crash canary: writes /var/tmp/com.apple.avfcache/fb_geo_canary before driving, removes after success. If present
@@ -27,10 +30,13 @@
 #include <notify.h>
 #include <os/log.h>
 #include <math.h>
+#include <string.h>
 
-#define FB_CACHE_DIR  @"/var/tmp/com.apple.avfcache"
-#define FB_CANARY     @"/var/tmp/com.apple.avfcache/fb_geo_canary"
 #define FB_POLL_SECONDS 3.0
+#define K_LAT   "com.fembabe.gps.lat"
+#define K_LNG   "com.fembabe.gps.lng"
+#define K_VALID "com.fembabe.gps.valid"
+#define K_UPD   "com.fembabe.gps.upd"
 
 static os_log_t gLog;
 static dispatch_queue_t gQueue;
@@ -40,6 +46,8 @@ static id gSilo;                // CLDispatchSilo from +getSilo
 static BOOL gActive;
 static double gLat, gLng;
 static BOOL gDormant;           // crash canary tripped → skip all driving
+static int tLat, tLng, tValid;  // notify tokens for the coordinate channel
+static BOOL gTokensOK;
 
 // Selectors on CLSimulationControllerAdapter (server-side — plural locations, NSArray).
 static SEL sAppendLocs, sStartSim, sStopSim, sClearSim, sSetRepeat, sSetInterval;
@@ -48,35 +56,27 @@ static SEL sInitLL;
 // CLDispatchSilo
 static SEL sSync;
 
-static uint32_t fbFNV1a(const char *s) {
-    uint32_t h = 2166136261u;
-    for (; *s; s++) { h ^= (uint8_t)*s; h *= 16777619u; }
-    return h;
-}
-
-static NSString *fbKey(const char *name) {
-    return [NSString stringWithFormat:@"_avc%08x", fbFNV1a(name)];
-}
-
 static BOOL fbTypesMatch(Class cls, SEL sel, const char *expected, BOOL instance) {
     Method m = instance ? class_getInstanceMethod(cls, sel) : class_getClassMethod(cls, sel);
     const char *t = m ? method_getTypeEncoding(m) : NULL;
     return t && strcmp(t, expected) == 0;
 }
 
+// Read the chosen coordinate from the notify-state channel published by FemBabeGeoBridge (SpringBoard). locationd's
+// sandbox blocks the avfcache file, so this is the only channel that reaches us. valid==0 means "off / nothing set".
 static BOOL fbReadCoord(double *outLat, double *outLng) {
-    NSString *latKey = fbKey("gpsLat"), *lngKey = fbKey("gpsLng");
-    for (NSString *f in @[@"cache.plist", @"prefs.plist"]) {
-        NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[FB_CACHE_DIR stringByAppendingPathComponent:f]];
-        id la = d[latKey], ln = d[lngKey];
-        if (![la respondsToSelector:@selector(doubleValue)] || ![ln respondsToSelector:@selector(doubleValue)]) continue;
-        double lat = [la doubleValue], lng = [ln doubleValue];
-        if (!isfinite(lat) || !isfinite(lng)) continue;
-        if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) continue;
-        if (lat == 0.0 && lng == 0.0) continue;
-        *outLat = lat; *outLng = lng; return YES;
-    }
-    return NO;
+    if (!gTokensOK) return NO;
+    uint64_t valid = 0;
+    if (notify_get_state(tValid, &valid) != NOTIFY_STATUS_OK || valid == 0) return NO;
+    uint64_t ul = 0, un = 0;
+    if (notify_get_state(tLat, &ul) != NOTIFY_STATUS_OK) return NO;
+    if (notify_get_state(tLng, &un) != NOTIFY_STATUS_OK) return NO;
+    double lat = 0, lng = 0;
+    memcpy(&lat, &ul, 8); memcpy(&lng, &un, 8);
+    if (!isfinite(lat) || !isfinite(lng)) return NO;
+    if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) return NO;
+    if (lat == 0.0 && lng == 0.0) return NO;
+    *outLat = lat; *outLng = lng; return YES;
 }
 
 static id fbMakeLocation(double lat, double lng) {
@@ -86,15 +86,18 @@ static id fbMakeLocation(double lat, double lng) {
     return ((id (*)(id, SEL, double, double))objc_msgSend)(alloc, sInitLL, lat, lng);
 }
 
-// Write / remove crash canary.
+// Crash canary, in locationd's own (sandbox-allowed) temp dir.
+static NSString *fbCanaryPath(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"fb_geo_canary"];
+}
 static void fbCanarySet(void) {
-    [@"1" writeToFile:FB_CANARY atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"1" writeToFile:fbCanaryPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 static void fbCanaryClear(void) {
-    [[NSFileManager defaultManager] removeItemAtPath:FB_CANARY error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:fbCanaryPath() error:nil];
 }
 static BOOL fbCanaryPresent(void) {
-    return [[NSFileManager defaultManager] fileExistsAtPath:FB_CANARY];
+    return [[NSFileManager defaultManager] fileExistsAtPath:fbCanaryPath()];
 }
 
 // Run a block on the silo queue (serialized with locationd's location pipeline).
@@ -265,9 +268,15 @@ __attribute__((constructor)) static void FBGeoInit(void) {
             os_log(gLog, "FemBabeGeo: adapter not yet available, will apply on first notify");
         });
 
-        // Re-read whenever the switcher changes the coordinate.
+        // Coordinate channel: FemBabeGeoBridge (SpringBoard) publishes lat/lng/valid as notify state (the file is
+        // sandbox-blocked here) and posts com.fembabe.gps.upd on change. Register the state tokens and re-read on upd.
+        gTokensOK = (notify_register_check(K_LAT, &tLat) == NOTIFY_STATUS_OK) &&
+                    (notify_register_check(K_LNG, &tLng) == NOTIFY_STATUS_OK) &&
+                    (notify_register_check(K_VALID, &tValid) == NOTIFY_STATUS_OK);
+        if (!gTokensOK) os_log_error(gLog, "FemBabeGeo: notify token registration failed");
+
         int token;
-        notify_register_dispatch("com.apple.avsd.gps", &token, gQueue, ^(int t) {
+        notify_register_dispatch(K_UPD, &token, gQueue, ^(int t) {
             (void)t;
             @autoreleasepool { fbApply(); }
         });
@@ -281,6 +290,6 @@ __attribute__((constructor)) static void FBGeoInit(void) {
         dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { fbApply(); } });
         dispatch_resume(gTimer);
 
-        os_log(gLog, "FemBabeGeo: v2 installed in locationd (server-side adapter path)");
+        os_log(gLog, "FemBabeGeo: v2.1 installed in locationd (notify-state coordinate channel)");
     }
 }

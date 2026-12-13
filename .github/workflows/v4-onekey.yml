@@ -67,6 +67,11 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeo.m -framework Foundation -framework CoreLocation -o FemBabeGeo.dylib
           ldid -S FemBabeGeo.dylib
           lipo -info FemBabeGeo.dylib
+      - name: Compile signed GPS sandbox bridge (SpringBoard-side notify republisher)
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeoBridge.m -framework Foundation -o FemBabeGeoBridge.dylib
+          ldid -S FemBabeGeoBridge.dylib
+          lipo -info FemBabeGeoBridge.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: v4-onekey-arm64e
@@ -76,3 +81,4 @@ jobs:
             FemBabePreviewFill.dylib
             FemBabeDaemonFPS.dylib
             FemBabeGeo.dylib
+            FemBabeGeoBridge.dylib
