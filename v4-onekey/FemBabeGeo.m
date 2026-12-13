@@ -31,6 +31,8 @@
 #include <os/log.h>
 #include <math.h>
 #include <string.h>
+#include <malloc/malloc.h>
+#include <mach/mach.h>
 
 #define FB_POLL_SECONDS 3.0
 #define K_LAT   "com.fembabe.gps.lat"
@@ -48,6 +50,9 @@ static double gLat, gLng;
 static BOOL gDormant;           // crash canary tripped → skip all driving
 static int tLat, tLng, tValid;  // notify tokens for the coordinate channel
 static BOOL gTokensOK;
+static Class gAdapterCls;
+static unsigned gDriveCount;    // how many times we drove the sim (for status)
+static int gLastReadOK = -1;    // last fbReadCoord result (for status)
 
 // Selectors on CLSimulationControllerAdapter (server-side — plural locations, NSArray).
 static SEL sAppendLocs, sStartSim, sStopSim, sClearSim, sSetRepeat, sSetInterval;
@@ -106,6 +111,45 @@ static void fbOnSilo(void (^block)(void)) {
     ((void (*)(id, SEL, id))objc_msgSend)(gSilo, sSync, block);
 }
 
+// Publish our own state so it can be read from any process (notifyd keeps the state even after locationd idles out).
+// bit0 = adapter captured, bit1 = dormant, bit2 = tokens ok, bit3 = lastReadOK, bits[8:15] = drive count (saturating).
+static void fbStatus(void) {
+    uint64_t s = 0;
+    if (gAdapter)   s |= 1u << 0;
+    if (gDormant)   s |= 1u << 1;
+    if (gTokensOK)  s |= 1u << 2;
+    if (gLastReadOK == 1) s |= 1u << 3;
+    s |= (uint64_t)(gDriveCount > 255 ? 255 : gDriveCount) << 8;
+    static int tStatus = -1;
+    if (tStatus == -1) { if (notify_register_check("com.fembabe.geo.status", &tStatus) != NOTIFY_STATUS_OK) tStatus = -2; }
+    if (tStatus >= 0) { notify_set_state(tStatus, s); notify_post("com.fembabe.geo.status"); }
+}
+
+// Safe heap scan for the single live CLSimulationControllerAdapter, in case beginService was called before our
+// swizzle was installed (locationd may already be running when the package is installed). object_getClass only reads
+// an allocated block's isa word, so this is safe for in-use ranges.
+static id gScanHit;
+static void fbRangeCB(task_t task, void *ctx, unsigned type, vm_range_t *ranges, unsigned count) {
+    (void)task; (void)ctx; (void)type;
+    for (unsigned i = 0; i < count; i++) {
+        if (ranges[i].size < sizeof(void *)) continue;
+        id obj = (__bridge id)(void *)(uintptr_t)ranges[i].address;
+        if (object_getClass(obj) == gAdapterCls) { gScanHit = obj; }
+    }
+}
+static id fbFindAdapter(void) {
+    if (!gAdapterCls) return nil;
+    gScanHit = nil;
+    vm_address_t *zones = NULL; unsigned zc = 0;
+    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &zc) != KERN_SUCCESS) return nil;
+    for (unsigned i = 0; i < zc; i++) {
+        malloc_zone_t *z = (malloc_zone_t *)zones[i];
+        if (z && z->introspect && z->introspect->enumerator)
+            z->introspect->enumerator(mach_task_self(), NULL, MALLOC_PTR_IN_USE_RANGE_TYPE, (vm_address_t)z, NULL, fbRangeCB);
+    }
+    return gScanHit;
+}
+
 static void fbStopOnSilo(void) {
     if (!gAdapter || !gActive) return;
     ((void (*)(id, SEL))objc_msgSend)(gAdapter, sStopSim);
@@ -115,10 +159,17 @@ static void fbStopOnSilo(void) {
 }
 
 static void fbApply(void) {
-    if (!gAdapter || gDormant) return;
+    if (gDormant) { fbStatus(); return; }
+    if (!gAdapter) {
+        gAdapter = fbFindAdapter();  // fallback capture (swizzle may have missed it)
+        if (gAdapter) os_log(gLog, "FemBabeGeo: captured adapter via heap scan");
+        else { fbStatus(); return; }
+    }
 
     double lat = 0, lng = 0;
     BOOL have = fbReadCoord(&lat, &lng);
+    gLastReadOK = have ? 1 : 0;
+    fbStatus();
 
     fbOnSilo(^{
         if (!have) { fbStopOnSilo(); return; }
@@ -139,9 +190,10 @@ static void fbApply(void) {
 
         fbCanaryClear();
 
-        gActive = YES; gLat = lat; gLng = lng;
+        gActive = YES; gLat = lat; gLng = lng; gDriveCount++;
         os_log(gLog, "FemBabeGeo: simulating %.6f, %.6f", lat, lng);
     });
+    fbStatus();
 }
 
 // --- Swizzle to capture the live adapter singleton ---
@@ -177,6 +229,7 @@ __attribute__((constructor)) static void FBGeoInit(void) {
             os_log_error(gLog, "FemBabeGeo: CLSimulationControllerAdapter not found");
             return;
         }
+        gAdapterCls = adapterCls;
 
         Class siloCls = NSClassFromString(@"CLDispatchSilo");
         if (!siloCls) {
@@ -290,6 +343,7 @@ __attribute__((constructor)) static void FBGeoInit(void) {
         dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { fbApply(); } });
         dispatch_resume(gTimer);
 
-        os_log(gLog, "FemBabeGeo: v2.1 installed in locationd (notify-state coordinate channel)");
+        fbStatus();
+        os_log(gLog, "FemBabeGeo: v2.2 installed in locationd (heap-scan capture + status)");
     }
 }
