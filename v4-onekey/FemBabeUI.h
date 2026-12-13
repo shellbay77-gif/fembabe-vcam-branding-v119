@@ -1267,9 +1267,19 @@ static __strong CIContext *engineContext;              // the engine's own conte
 static CFStringRef const kFBPrezoomTag=CFSTR("com.fembabe.prezoom");          // NSData FBPrezoomRecord
 static CFStringRef const kFBPrezoomSource=CFSTR("com.fembabe.prezoom.source"); // full-resolution source buffer
 typedef struct{double z,px,py;uint32_t prezoomed;uint32_t sourceID;int32_t rotation;int32_t pad;double cameraZoom;}FBPrezoomRecord;
+// Still or video? Asked of the engine itself (+[AVSLocalDataProvider shared].isVideo). The earlier render-rate guess
+// (4 renders in 1 s = video) misread the burst of renders when a photo is first loaded as a video: the cached still
+// frame stayed unmarked and was never pre-zoomed (soft zoom in every app). The rate guess remains only as a fallback
+// when the engine's provider cannot be asked.
 static uint64_t recentRenderAt[4];static unsigned recentRenderIndex;
-static BOOL looksLikeVideo(uint64_t now){            // 4 shrink renders within 1 s = moving video, not a still
+static BOOL looksLikeVideo(uint64_t now){
  recentRenderAt[recentRenderIndex++&3]=now;
+ Class cls=NSClassFromString(@"AVSLocalDataProvider");
+ SEL shared=sel_registerName("shared"),isVideo=sel_registerName("isVideo");
+ if(cls&&[cls respondsToSelector:shared]){
+  id provider=((id(*)(id,SEL))objc_msgSend)(cls,shared);
+  if(provider&&[provider respondsToSelector:isVideo])return ((BOOL(*)(id,SEL))objc_msgSend)(provider,isVideo);
+ }
  uint64_t oldest=recentRenderAt[recentRenderIndex&3];
  return oldest&&now-oldest<1000000000ull;
 }
