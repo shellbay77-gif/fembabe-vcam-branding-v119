@@ -1706,8 +1706,16 @@ static double galleryDecodeScale(double w,double h,double nativeW,double nativeH
  // playing video keep more original detail. Measured on the iPhone 11 with a 4K clip: ~+50 MB SpringBoard, 24 fps
  // held, decode 12-17 ms. Under memory pressure it falls back to fill x zoom capped at 2.4 MP. Applies when the
  // decoder is next created (each loop), so zoom taps never rebuild it.
+ // Hysteresis (4.0.125): the iPhone 11 sits at memory level 14-17 while a video plays, so a single threshold flipped
+ // the decode size between loops - each flip builds a fresh set of 7-8 engine pool buffers while the old set is
+ // still being released (a transient spike) and changes detail loop to loop. The bigger size turns on at level >= 15
+ // and only turns off below 11; the engine's own freeze point is below 6.
+ static atomic_bool fullTier;
  int level=0;size_t size=sizeof level;
- if(sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)==0&&level>=15)
+ BOOL known=sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)==0;
+ BOOL full=known&&(atomic_load(&fullTier)?level>=11:level>=15);
+ atomic_store(&fullTier,full);
+ if(full)
   k=fmin(fmin(nativeW/w,nativeH/h),sqrt(FB_GALLERY_FULL_MAX_PIXELS/(w*h)));
  else k=fmin(k,sqrt(FB_GALLERY_MAX_PIXELS/(w*h)));         // memory cap
  return k>1.02?k:1.0;
