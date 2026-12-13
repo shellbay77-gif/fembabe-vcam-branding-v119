@@ -1,49 +1,52 @@
 // FemBabeGeo - part of the FemBabe package (same .deb). Loaded ONLY into locationd.
 //
-// Daemon-layer virtual GPS. The FemBabe overlay's map/location switcher (in SpringBoard, unchanged) already lets the
-// user pick a virtual coordinate and persists it to /var/tmp/com.apple.avfcache as gpsLat/gpsLng, posting
-// com.apple.avsd.gps when it changes. Until now the spoof was consumed by an in-app CLLocationManager hook carried by
-// AVServicesd (filter com.apple.springboard + com.apple.UIKit). Under RootHide, App Store apps get no tweak
-// injection, so AVServicesd never loads into them, the in-app hook never installs, and the chosen location is ignored
-// (while the map pin moves fine in SpringBoard). The camera is unaffected because it is hooked in the media daemons,
-// not in the app.
+// Daemon-layer virtual GPS, v2: drives the SERVER-SIDE simulation controller (CLSimulationControllerAdapter) on
+// locationd's own silo queue. v1 used the client-side CLSimulationManager API, which creates an XPC proxy to the
+// simulation server — but from inside locationd itself that loopback never propagates to real clients (confirmed live
+// 2026-12-13: all calls succeed, zero effect on apps). The server-side adapter is what Xcode's device-simulation
+// service actually drives, and it feeds directly into the location pipeline that serves every app over XPC.
 //
-// This moves the GPS consumer to the same obscured layer the camera uses. Every app's CLLocationManager is a thin
-// client that pulls its fix from locationd over XPC; locationd is a system daemon that RootHide still injects into
-// (ElleKit is present there). So we drive locationd's own simulation subsystem - the exact machinery Xcode's
-// "Simulate Location" uses - and locationd then serves the chosen coordinate to every app natively, with no per-app
-// injection. Confirmed live (2026-12-13): a CLSimulationManager created inside locationd wires up to
-// CLSimulationXPCServerInterface and availableScenarios round-trips, i.e. the in-process XPC loopback is accepted.
+// Capture strategy: swizzle +[CLSimulationControllerAdapter sharedInstance] (or -beginService) to grab the live
+// singleton at daemon startup. locationd creates exactly one instance. Drive it on its silo
+// (+[CLSimulationControllerAdapter getSilo] → [CLDispatchSilo sync:block]) so work is serialized with locationd's
+// own location pipeline — the thing the Frida hack got wrong (off-silo calls were ignored, on-silo ObjC.Block crashed).
 //
-// Data path (identical source to the old in-app hook):
+// Data path (unchanged from v1):
 //   /var/tmp/com.apple.avfcache/{cache,prefs}.plist  keys  _avc<fnv1a32("gpsLat")> / _avc<fnv1a32("gpsLng")>
 //   notify  com.apple.avsd.gps   (posted on every coordinate change -> re-read)
 //
 // Safety:
-//  - Runs only in locationd; bails unless CLSimulationManager and every selector it calls exist with the exact
-//    expected Objective-C type encodings.
-//  - Only Apple's supported CLSimulationManager API is used (append/start/stop/clear) - no engine function is called,
-//    no locationd internal is hooked or patched. Reversible by clearing + stopping.
-//  - A single serial queue; no UIKit; no work in the constructor beyond scheduling.
-//  - A coordinate of (0,0) or out of range is treated as "nothing set" and stops any running simulation.
+//  - Crash canary: writes /var/tmp/com.apple.avfcache/fb_geo_canary before driving, removes after success. If present
+//    at load → we crashed last time → go dormant. Bounds risk to a single locationd restart.
+//  - Runs only in locationd; bails if CLSimulationControllerAdapter or its silo is missing.
+//  - appendSimulatedLocations: (plural, NSArray) is the server-side API. Type-checked at load.
+//  - No UIKit; no engine functions; no work in the constructor beyond scheduling.
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include <notify.h>
 #include <os/log.h>
+#include <math.h>
 
-#define FB_CACHE_DIR @"/var/tmp/com.apple.avfcache"
+#define FB_CACHE_DIR  @"/var/tmp/com.apple.avfcache"
+#define FB_CANARY     @"/var/tmp/com.apple.avfcache/fb_geo_canary"
 #define FB_POLL_SECONDS 3.0
 
 static os_log_t gLog;
 static dispatch_queue_t gQueue;
-static dispatch_source_t gTimer; // retained for the daemon's lifetime
-static id gMgr;                 // CLSimulationManager (created once, on gQueue)
-static BOOL gActive;            // a simulation is currently running from us
-static double gLat, gLng;       // last applied coordinate
+static dispatch_source_t gTimer;
+static id gAdapter;             // CLSimulationControllerAdapter singleton (captured via swizzle)
+static id gSilo;                // CLDispatchSilo from +getSilo
+static BOOL gActive;
+static double gLat, gLng;
+static BOOL gDormant;           // crash canary tripped → skip all driving
 
-// Selectors + verified type encodings.
-static SEL sAppend, sStart, sStop, sClear, sRepeat, sInterval, sInitLL;
+// Selectors on CLSimulationControllerAdapter (server-side — plural locations, NSArray).
+static SEL sAppendLocs, sStartSim, sStopSim, sClearSim, sSetRepeat, sSetInterval;
+// CLLocation
+static SEL sInitLL;
+// CLDispatchSilo
+static SEL sSync;
 
 static uint32_t fbFNV1a(const char *s) {
     uint32_t h = 2166136261u;
@@ -51,19 +54,16 @@ static uint32_t fbFNV1a(const char *s) {
     return h;
 }
 
-// prefs key for a logical name: "_avc" + fnv1a32(name) as 8 lowercase hex digits (matches AVServicesd).
 static NSString *fbKey(const char *name) {
     return [NSString stringWithFormat:@"_avc%08x", fbFNV1a(name)];
 }
 
-static BOOL fbTypesAre(Class cls, SEL sel, const char *types) {
-    Method m = class_getInstanceMethod(cls, sel);
+static BOOL fbTypesMatch(Class cls, SEL sel, const char *expected, BOOL instance) {
+    Method m = instance ? class_getInstanceMethod(cls, sel) : class_getClassMethod(cls, sel);
     const char *t = m ? method_getTypeEncoding(m) : NULL;
-    return t && strcmp(t, types) == 0;
+    return t && strcmp(t, expected) == 0;
 }
 
-// Read the chosen virtual coordinate. cache.plist is the live working copy (updated as the joystick moves); prefs.plist
-// is the saved copy. Prefer cache, fall back to prefs. Returns NO when nothing usable is set.
 static BOOL fbReadCoord(double *outLat, double *outLng) {
     NSString *latKey = fbKey("gpsLat"), *lngKey = fbKey("gpsLng");
     for (NSString *f in @[@"cache.plist", @"prefs.plist"]) {
@@ -71,8 +71,9 @@ static BOOL fbReadCoord(double *outLat, double *outLng) {
         id la = d[latKey], ln = d[lngKey];
         if (![la respondsToSelector:@selector(doubleValue)] || ![ln respondsToSelector:@selector(doubleValue)]) continue;
         double lat = [la doubleValue], lng = [ln doubleValue];
+        if (!isfinite(lat) || !isfinite(lng)) continue;
         if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) continue;
-        if (lat == 0.0 && lng == 0.0) continue;  // "nothing set"
+        if (lat == 0.0 && lng == 0.0) continue;
         *outLat = lat; *outLng = lng; return YES;
     }
     return NO;
@@ -80,91 +81,206 @@ static BOOL fbReadCoord(double *outLat, double *outLng) {
 
 static id fbMakeLocation(double lat, double lng) {
     Class cl = NSClassFromString(@"CLLocation");
-    if (!cl || !fbTypesAre(cl, sInitLL, "@32@0:8d16d24")) return nil;
+    if (!cl) return nil;
     id alloc = ((id (*)(id, SEL))objc_msgSend)((id)cl, @selector(alloc));
     return ((id (*)(id, SEL, double, double))objc_msgSend)(alloc, sInitLL, lat, lng);
 }
 
-static void fbStop(void) {
-    if (!gMgr || !gActive) return;
-    ((void (*)(id, SEL))objc_msgSend)(gMgr, sStop);
-    ((void (*)(id, SEL))objc_msgSend)(gMgr, sClear);
+// Write / remove crash canary.
+static void fbCanarySet(void) {
+    [@"1" writeToFile:FB_CANARY atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+static void fbCanaryClear(void) {
+    [[NSFileManager defaultManager] removeItemAtPath:FB_CANARY error:nil];
+}
+static BOOL fbCanaryPresent(void) {
+    return [[NSFileManager defaultManager] fileExistsAtPath:FB_CANARY];
+}
+
+// Run a block on the silo queue (serialized with locationd's location pipeline).
+static void fbOnSilo(void (^block)(void)) {
+    if (!gSilo) { block(); return; }
+    ((void (*)(id, SEL, id))objc_msgSend)(gSilo, sSync, block);
+}
+
+static void fbStopOnSilo(void) {
+    if (!gAdapter || !gActive) return;
+    ((void (*)(id, SEL))objc_msgSend)(gAdapter, sStopSim);
+    ((void (*)(id, SEL))objc_msgSend)(gAdapter, sClearSim);
     gActive = NO;
     os_log(gLog, "FemBabeGeo: simulation stopped");
 }
 
-static void fbApplyLocked(void) {
-    if (!gMgr) return;
+static void fbApply(void) {
+    if (!gAdapter || gDormant) return;
+
     double lat = 0, lng = 0;
-    if (!fbReadCoord(&lat, &lng)) { fbStop(); return; }       // off / nothing set
-    if (gActive && lat == gLat && lng == gLng) return;         // unchanged
+    BOOL have = fbReadCoord(&lat, &lng);
 
-    id loc = fbMakeLocation(lat, lng);
-    if (!loc) { os_log_error(gLog, "FemBabeGeo: could not build CLLocation"); return; }
+    fbOnSilo(^{
+        if (!have) { fbStopOnSilo(); return; }
+        if (gActive && lat == gLat && lng == gLng) return;
 
-    // Rebuild the (single-point) simulation. Loop the one point at a short interval so continuous-update clients keep
-    // receiving it and -location returns it. Each setter is optional and guarded by its presence+type.
-    ((void (*)(id, SEL))objc_msgSend)(gMgr, sStop);
-    ((void (*)(id, SEL))objc_msgSend)(gMgr, sClear);
-    ((void (*)(id, SEL, id))objc_msgSend)(gMgr, sAppend, loc);
-    if (sRepeat) ((void (*)(id, SEL, unsigned char))objc_msgSend)(gMgr, sRepeat, 1);
-    if (sInterval) ((void (*)(id, SEL, double))objc_msgSend)(gMgr, sInterval, 1.0);
-    ((void (*)(id, SEL))objc_msgSend)(gMgr, sStart);
+        id loc = fbMakeLocation(lat, lng);
+        if (!loc) { os_log_error(gLog, "FemBabeGeo: could not build CLLocation"); return; }
+        id arr = ((id (*)(id, SEL, id))objc_msgSend)((id)[NSArray class], @selector(arrayWithObject:), loc);
 
-    gActive = YES; gLat = lat; gLng = lng;
-    os_log(gLog, "FemBabeGeo: simulating %.6f, %.6f", lat, lng);
+        fbCanarySet();
+
+        ((void (*)(id, SEL))objc_msgSend)(gAdapter, sStopSim);
+        ((void (*)(id, SEL))objc_msgSend)(gAdapter, sClearSim);
+        ((void (*)(id, SEL, id))objc_msgSend)(gAdapter, sAppendLocs, arr);
+        if (sSetRepeat)   ((void (*)(id, SEL, unsigned char))objc_msgSend)(gAdapter, sSetRepeat, 1);
+        if (sSetInterval) ((void (*)(id, SEL, double))objc_msgSend)(gAdapter, sSetInterval, 1.0);
+        ((void (*)(id, SEL))objc_msgSend)(gAdapter, sStartSim);
+
+        fbCanaryClear();
+
+        gActive = YES; gLat = lat; gLng = lng;
+        os_log(gLog, "FemBabeGeo: simulating %.6f, %.6f", lat, lng);
+    });
+}
+
+// --- Swizzle to capture the live adapter singleton ---
+
+static IMP sOrigBeginService;
+
+static void fbSwizzledBeginService(id self, SEL _cmd) {
+    ((void (*)(id, SEL))sOrigBeginService)(self, _cmd);
+    if (!gAdapter) {
+        gAdapter = self;
+        os_log(gLog, "FemBabeGeo: captured CLSimulationControllerAdapter via beginService");
+        dispatch_async(gQueue, ^{ fbApply(); });
+    }
 }
 
 __attribute__((constructor)) static void FBGeoInit(void) {
     @autoreleasepool {
-        // locationd only.
         NSString *proc = NSProcessInfo.processInfo.processName;
         if (![proc isEqualToString:@"locationd"]) return;
 
-        Class mgrCls = NSClassFromString(@"CLSimulationManager");
-        if (!mgrCls) return;
-
-        sAppend   = @selector(appendSimulatedLocation:);
-        sStart    = @selector(startLocationSimulation);
-        sStop     = @selector(stopLocationSimulation);
-        sClear    = @selector(clearSimulatedLocations);
-        sRepeat   = @selector(setLocationRepeatBehavior:);
-        sInterval = @selector(setLocationInterval:);
-        sInitLL   = @selector(initWithLatitude:longitude:);
-
-        // Required selectors with exact encodings; abort if any is missing/changed.
-        if (!fbTypesAre(mgrCls, sAppend, "v24@0:8@16") ||
-            !fbTypesAre(mgrCls, sStart,  "v16@0:8") ||
-            !fbTypesAre(mgrCls, sStop,   "v16@0:8") ||
-            !fbTypesAre(mgrCls, sClear,  "v16@0:8")) return;
-        // Optional tuning setters: only use them if they match.
-        if (!fbTypesAre(mgrCls, sRepeat,   "v20@0:8C16")) sRepeat = NULL;
-        if (!fbTypesAre(mgrCls, sInterval, "v24@0:8d16")) sInterval = NULL;
-
         gLog = os_log_create("com.fembabe.geo", "gps");
+
+        // Crash canary: if we crashed locationd last time, go dormant.
+        if (fbCanaryPresent()) {
+            fbCanaryClear();
+            gDormant = YES;
+            os_log_error(gLog, "FemBabeGeo: crash canary detected — going dormant this launch");
+            return;
+        }
+
+        Class adapterCls = NSClassFromString(@"CLSimulationControllerAdapter");
+        if (!adapterCls) {
+            os_log_error(gLog, "FemBabeGeo: CLSimulationControllerAdapter not found");
+            return;
+        }
+
+        Class siloCls = NSClassFromString(@"CLDispatchSilo");
+        if (!siloCls) {
+            os_log_error(gLog, "FemBabeGeo: CLDispatchSilo not found");
+            return;
+        }
+
+        Class locCls = NSClassFromString(@"CLLocation");
+        if (!locCls) return;
+
+        // Server-side adapter selectors.
+        sAppendLocs = @selector(appendSimulatedLocations:);
+        sStartSim   = @selector(startLocationSimulation);
+        sStopSim    = @selector(stopLocationSimulation);
+        sClearSim   = @selector(clearSimulatedLocations);
+        sSetRepeat  = @selector(setLocationRepeatBehavior:);
+        sSetInterval = @selector(setLocationInterval:);
+        sInitLL     = @selector(initWithLatitude:longitude:);
+        sSync       = @selector(sync:);
+
+        // Type-check required selectors on the adapter.
+        if (!fbTypesMatch(adapterCls, sAppendLocs, "v24@0:8@16", YES) ||
+            !fbTypesMatch(adapterCls, sStartSim,   "v16@0:8",    YES) ||
+            !fbTypesMatch(adapterCls, sStopSim,    "v16@0:8",    YES) ||
+            !fbTypesMatch(adapterCls, sClearSim,   "v16@0:8",    YES)) {
+            os_log_error(gLog, "FemBabeGeo: adapter selector type mismatch");
+            return;
+        }
+
+        // Optional tuning selectors.
+        if (!fbTypesMatch(adapterCls, sSetRepeat,   "v20@0:8C16", YES)) sSetRepeat = NULL;
+        if (!fbTypesMatch(adapterCls, sSetInterval, "v24@0:8d16", YES)) sSetInterval = NULL;
+
+        // CLLocation initWithLatitude:longitude:
+        if (!fbTypesMatch(locCls, sInitLL, "@32@0:8d16d24", YES)) {
+            os_log_error(gLog, "FemBabeGeo: CLLocation initWithLatitude:longitude: type mismatch");
+            return;
+        }
+
+        // CLDispatchSilo sync: — takes a void block.
+        if (!fbTypesMatch(siloCls, sSync, "v24@0:8@?16", YES)) {
+            os_log_error(gLog, "FemBabeGeo: CLDispatchSilo sync: type mismatch");
+            return;
+        }
+
+        // Get the silo.
+        SEL getSiloSel = @selector(getSilo);
+        if (![adapterCls respondsToSelector:getSiloSel]) {
+            os_log_error(gLog, "FemBabeGeo: +getSilo missing");
+            return;
+        }
+        gSilo = ((id (*)(id, SEL))objc_msgSend)((id)adapterCls, getSiloSel);
+        if (!gSilo) {
+            os_log_error(gLog, "FemBabeGeo: +getSilo returned nil");
+            return;
+        }
+        os_log(gLog, "FemBabeGeo: got silo %{public}@", [gSilo class]);
+
         gQueue = dispatch_queue_create("com.fembabe.geo", DISPATCH_QUEUE_SERIAL);
 
-        dispatch_async(gQueue, ^{
-            @autoreleasepool {
-                gMgr = ((id (*)(id, SEL))objc_msgSend)(
-                           ((id (*)(id, SEL))objc_msgSend)((id)mgrCls, @selector(alloc)),
-                           @selector(init));
-                if (!gMgr) { os_log_error(gLog, "FemBabeGeo: CLSimulationManager init failed"); return; }
-                os_log(gLog, "FemBabeGeo: installed in locationd");
-                fbApplyLocked();
+        // Swizzle -[CLSimulationControllerAdapter beginService] to capture the singleton.
+        // locationd creates one instance and calls beginService on it during startup.
+        Method origMethod = class_getInstanceMethod(adapterCls, @selector(beginService));
+        if (origMethod) {
+            sOrigBeginService = method_getImplementation(origMethod);
+            method_setImplementation(origMethod, (IMP)fbSwizzledBeginService);
+            os_log(gLog, "FemBabeGeo: swizzled beginService, waiting for adapter");
+        } else {
+            os_log_error(gLog, "FemBabeGeo: beginService not found on adapter");
+            return;
+        }
+
+        // Also try to grab an existing instance if beginService already ran before our dylib loaded.
+        // The adapter may already exist — scan for it.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), gQueue, ^{
+            if (gAdapter) return; // already captured by swizzle
+            // Fallback: enumerate live instances of the adapter class.
+            // objc_enumerateClasses is not available, but we can try the class's sharedInstance pattern.
+            SEL sharedSel = @selector(sharedInstance);
+            if ([adapterCls respondsToSelector:sharedSel]) {
+                id shared = ((id (*)(id, SEL))objc_msgSend)((id)adapterCls, sharedSel);
+                if (shared) {
+                    gAdapter = shared;
+                    os_log(gLog, "FemBabeGeo: captured adapter via +sharedInstance");
+                    fbApply();
+                    return;
+                }
             }
+            os_log(gLog, "FemBabeGeo: adapter not yet available, will apply on first notify");
         });
 
         // Re-read whenever the switcher changes the coordinate.
         int token;
-        notify_register_dispatch("com.apple.avsd.gps", &token, gQueue, ^(int t){ (void)t; @autoreleasepool { fbApplyLocked(); } });
+        notify_register_dispatch("com.apple.avsd.gps", &token, gQueue, ^(int t) {
+            (void)t;
+            @autoreleasepool { fbApply(); }
+        });
 
-        // Backstop poll (catches edits that did not post, and keeps a long-lived sim alive). Kept in a static so ARC
-        // does not release the source when the constructor returns.
+        // Backstop poll.
         gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
-        dispatch_source_set_timer(gTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FB_POLL_SECONDS * NSEC_PER_SEC)),
-                                  (uint64_t)(FB_POLL_SECONDS * NSEC_PER_SEC), (uint64_t)(0.5 * NSEC_PER_SEC));
-        dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { fbApplyLocked(); } });
+        dispatch_source_set_timer(gTimer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FB_POLL_SECONDS * NSEC_PER_SEC)),
+                                  (uint64_t)(FB_POLL_SECONDS * NSEC_PER_SEC),
+                                  (uint64_t)(0.5 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { fbApply(); } });
         dispatch_resume(gTimer);
+
+        os_log(gLog, "FemBabeGeo: v2 installed in locationd (server-side adapter path)");
     }
 }

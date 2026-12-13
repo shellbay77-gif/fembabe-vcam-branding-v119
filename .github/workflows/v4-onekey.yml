@@ -64,7 +64,7 @@ jobs:
           otool -l -arch arm64e FemBabePreviewFill.dylib | grep -A3 LC_BUILD_VERSION | head -5
       - name: Compile signed virtual GPS (locationd-side, RootHide-proof location spoof)
         run: |
-          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeo.m -framework Foundation -o FemBabeGeo.dylib
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeo.m -framework Foundation -framework CoreLocation -o FemBabeGeo.dylib
           ldid -S FemBabeGeo.dylib
           lipo -info FemBabeGeo.dylib
       - uses: actions/upload-artifact@v4
