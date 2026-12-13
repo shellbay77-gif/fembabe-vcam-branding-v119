@@ -1310,10 +1310,12 @@ static CIImage *prezoomImage(CIImage *engineImage,double z,double px,double py,i
  CIImage *black=[[CIImage imageWithColor:[CIColor colorWithRed:0 green:0 blue:0 alpha:1]] imageByCroppingToRect:e];
  return [[[engineImage imageByApplyingTransform:t] imageByCompositingOverImage:black] imageByCroppingToRect:e];
 }
+// source NULL = video frame: drawn fresh every frame, so it is never redrawn later and keeps no source alive.
 static void tagFrame(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,int rot,double cameraZoom,BOOL prezoomed){
  FBPrezoomRecord rec={z,px,py,prezoomed?1u:0u,surfaceID(source),rot,0,cameraZoom};
  CVBufferSetAttachment(frame,kFBPrezoomTag,(__bridge CFDataRef)[NSData dataWithBytes:&rec length:sizeof rec],kCVAttachmentMode_ShouldNotPropagate);
- CVBufferSetAttachment(frame,kFBPrezoomSource,source,kCVAttachmentMode_ShouldNotPropagate);
+ if(source)CVBufferSetAttachment(frame,kFBPrezoomSource,source,kCVAttachmentMode_ShouldNotPropagate);
+ else CVBufferRemoveAttachment(frame,kFBPrezoomSource);
 }
 static void untagFrame(CVPixelBufferRef frame){
  CVBufferRemoveAttachment(frame,kFBPrezoomTag);CVBufferRemoveAttachment(frame,kFBPrezoomSource);
@@ -1354,14 +1356,15 @@ static void render2Hook(CIContext *self,SEL _cmd,CIImage *image,CVPixelBufferRef
  double z=1,px=0,py=0;int rot=0;
  BOOL still=!looksLikeVideo(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
  BOOL big=(double)CVPixelBufferGetWidth(source)*(double)CVPixelBufferGetHeight(source)>=FB_PREZOOM_MIN_SOURCE_PIXELS;
- if(!still||!big){untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
+ if(!big){untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
  BOOL supported=currentPrezoom(&z,&px,&py,&rot);
  double cameraZoom=1;int wide=1;
  BOOL prezoomed=supported&&prezoomPlan(frame,z,rot,&cameraZoom,&wide);
  CIImage *drawn=prezoomed?prezoomImage(image,z,px,py,rot,cameraZoom,wide,NULL):image;
  if(!drawn){drawn=image;prezoomed=NO;}
  ((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,drawn,frame);
- tagFrame(frame,source,prezoomed?z:1,prezoomed?px:0,prezoomed?py:0,prezoomed?rot:0,prezoomed?cameraZoom:1,prezoomed);   // still frame: remember its source
+ if(!still&&!prezoomed){untagFrame(frame);return;}      // plain video frame: nothing to remember
+ tagFrame(frame,still?source:NULL,prezoomed?z:1,prezoomed?px:0,prezoomed?py:0,prezoomed?rot:0,prezoomed?cameraZoom:1,prezoomed);
 }
 // Re-draw a cached still frame for the current transform (or back to plain when unsupported). NO on any failure.
 static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,double px,double py,int rot,double cameraZoom,int wide,BOOL prezoom){
@@ -1408,7 +1411,7 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
  BOOL composable=prezoomed&&!(region.u0==0&&region.v0==0&&region.u1==1&&region.v1==1);
  atomic_store(&servedPrezoomRegion,composable?fb_view_pack(region):0);atomic_store(&servedPrezoomAt,now);
- atomic_store(&lastServedPrezoomStill,tag!=NULL);
+ atomic_store(&lastServedPrezoomStill,tag!=NULL&&CVBufferGetAttachment(frame,kFBPrezoomSource,NULL)!=NULL);
  overrideHeaderTransform=prezoomed;
  void *result=origSlotWrite(frame,seq);
  overrideHeaderTransform=0;
@@ -1646,7 +1649,8 @@ static void installPullRateFloor(const void *avsBase){
 // FB_GALLERY_MAX_PIXELS (memory: the engine keeps a few of these BGRA frames buffered). Same decoder, same format,
 // same pixel path - only the output size changes. A new zoom applies when the decoder is next created (each loop).
 #define FB_GALLERY_MAX_PIXELS 2400000.0
-#define FB_GALLERY_MAX_ZOOM 2.0
+#define FB_GALLERY_ZOOMED_MAX_PIXELS 3500000.0
+#define FB_GALLERY_MAX_ZOOM 3.0
 #if __arm64e__
 #define AVS_GALLERY_DECODER_RET 0x52a1c
 static const uint8_t galleryDecoderCall[12]={0x02,0x00,0x80,0xd2,0xe5,0x03,0x13,0xaa,0xf8,0x9b,0x05,0x94};
@@ -1688,7 +1692,14 @@ static double galleryDecodeScale(double w,double h,double nativeW,double nativeH
  double zoom=fmin(fmax(atomic_load(&galleryZoom),1.0),FB_GALLERY_MAX_ZOOM);
  double k=fill*zoom;
  k=fmin(k,fmin(nativeW/w,nativeH/h));                       // never above the video's own resolution
- k=fmin(k,sqrt(FB_GALLERY_MAX_PIXELS/(w*h)));               // memory cap
+ // Zoomed tier (video crop-first test): with the zoom now cut from the decoded frame before the ~2 MP handoff, a
+ // bigger decode only helps while zoomed in. Above 1.3x zoom AND with healthy memory (kern.memorystatus_level >= 15)
+ // the cap is FB_GALLERY_ZOOMED_MAX_PIXELS, otherwise the measured 2.4 MP. Applies when the decoder is next created
+ // (each loop), so zoom taps never rebuild it.
+ double cap=FB_GALLERY_MAX_PIXELS;
+ int level=0;size_t size=sizeof level;
+ if(atomic_load(&galleryZoom)>1.3&&sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)==0&&level>=15)cap=FB_GALLERY_ZOOMED_MAX_PIXELS;
+ k=fmin(k,sqrt(cap/(w*h)));                                  // memory cap
  return k>1.02?k:1.0;
 }
 static int32_t decoderCreateHook(CFAllocatorRef allocator,const void *format,CFDictionaryRef spec,CFDictionaryRef attrs,const void *callback,void *out){
