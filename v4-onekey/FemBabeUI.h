@@ -1844,6 +1844,24 @@ static BOOL galleryReady(void){
  }
  return YES;
 }
+// USB / Wi-Fi stream readiness (4.0.126): AVSRemoteDataProvider decodes the PC stream whether or not a camera is
+// open and stamps every stored frame (_latestFrameStoreTime, CACurrentMediaTime clock - verified live). Running with
+// a frame stored in the last 1.5 s = a live stream is ready to inject, so the camera floor applies on an app's first
+// open in USB mode too (it only covered gallery before). Ivars are read by name with their types checked.
+static BOOL remoteStreamReady(void){
+ Class cls=NSClassFromString(@"AVSRemoteDataProvider");
+ if(!cls||![cls respondsToSelector:sel_registerName("shared")])return NO;
+ id provider=((id(*)(id,SEL))objc_msgSend)(cls,sel_registerName("shared"));
+ if(!provider)return NO;
+ Ivar running=class_getInstanceVariable(cls,"_isRunning"),stored=class_getInstanceVariable(cls,"_latestFrameStoreTime");
+ if(!running||!stored)return NO;
+ const char *rt=ivar_getTypeEncoding(running),*st=ivar_getTypeEncoding(stored);
+ if(!rt||!st||strcmp(rt,"B")!=0||strcmp(st,"d")!=0)return NO;
+ uint8_t *base=(uint8_t *)(__bridge void *)provider;
+ if(!*(BOOL *)(base+ivar_getOffset(running)))return NO;
+ double t=*(double *)(base+ivar_getOffset(stored)),age=CACurrentMediaTime()-t;
+ return t>0&&age>=0&&age<=1.5;
+}
 static void startReadinessPublisher(void){
  static dispatch_source_t timer;static int token=-1;static uint64_t generation;static int lastReady=-1;
  if(timer)return;
@@ -1854,7 +1872,7 @@ static void startReadinessPublisher(void){
  dispatch_source_set_event_handler(timer,^{
   if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
   BOOL ready=NO;
-  @try{ready=galleryReady();}@catch(__unused NSException *e){ready=NO;}
+  @try{ready=(galleryReady()||remoteStreamReady());}@catch(__unused NSException *e){ready=NO;}
   if(ready){
    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
    if(notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK)lastReady=1;
