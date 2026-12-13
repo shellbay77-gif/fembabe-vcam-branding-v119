@@ -1,73 +1,75 @@
 // FemBabeGeo - part of the FemBabe package (same .deb). Loaded ONLY into locationd.
 //
-// Daemon-layer virtual GPS, v2: drives the SERVER-SIDE simulation controller (CLSimulationControllerAdapter) on
-// locationd's own silo queue. v1 used the client-side CLSimulationManager API, which creates an XPC proxy to the
-// simulation server — but from inside locationd itself that loopback never propagates to real clients (confirmed live
-// 2026-12-13: all calls succeed, zero effect on apps). The server-side adapter is what Xcode's device-simulation
-// service actually drives, and it feeds directly into the location pipeline that serves every app over XPC.
+// Daemon-layer virtual GPS, v3: DELIVERY HOOK. Earlier versions drove Apple's simulation subsystem
+// (CLSimulationControllerAdapter); that was proven to CRASH locationd when actually driven in-process (v2.x), so it's
+// abandoned. Instead we hook CLClientGetLocation - the CoreLocation export locationd uses to hand a client its current
+// fix - and overwrite the coordinate it returns. No simulation machinery is touched.
 //
-// Capture strategy: swizzle +[CLSimulationControllerAdapter sharedInstance] (or -beginService) to grab the live
-// singleton at daemon startup. locationd creates exactly one instance. Drive it on its silo
-// (+[CLSimulationControllerAdapter getSilo] → [CLDispatchSilo sync:block]) so work is serialized with locationd's
-// own location pipeline — the thing the Frida hack got wrong (off-silo calls were ignored, on-silo ObjC.Block crashed).
+//   int CLClientGetLocation(CLClientRef client, x1, CLLocationStruct *out)   // returns 1 when *out got a valid fix
+// The coordinate pair (two doubles: latitude @ +0x64, longitude @ +0x6c) lives in *out; we rewrite it when a virtual
+// location is set. (CLClientGetLocation is a PULL api; if a target app relies purely on push/continuous updates this
+// may not reach it - this build is the experiment that tells us.)
 //
-// Data path (v2.1): locationd's sandbox DENIES /var/tmp/com.apple.avfcache (open() -> EPERM; confirmed live
-// 2026-12-13), so the coordinate file can't be read here. FemBabeGeoBridge (in SpringBoard, which can read it)
-// republishes the coordinate as notify(3) STATE - not gated by the file sandbox - on three keys we read:
-//   com.fembabe.gps.lat / com.fembabe.gps.lng  - the double's 64-bit pattern
-//   com.fembabe.gps.valid - 1 = usable coordinate set, 0 = off
-//   com.fembabe.gps.upd   - posted by the bridge after it updates the state, so we re-read immediately
+// Coordinate channel (v2.1, unchanged): locationd's sandbox DENIES /var/tmp/com.apple.avfcache (open()->EPERM), so the
+// file can't be read here. FemBabeGeoBridge (in SpringBoard) republishes the coordinate as notify(3) STATE:
+//   com.fembabe.gps.lat / com.fembabe.gps.lng  (double's 64-bit pattern),  com.fembabe.gps.valid (1=set, 0=off),
+//   com.fembabe.gps.upd  (posted on change). We cache the coordinate and the hook reads the cache (hot path).
 //
-// Safety:
-//  - Crash canary: writes /var/tmp/com.apple.avfcache/fb_geo_canary before driving, removes after success. If present
-//    at load → we crashed last time → go dormant. Bounds risk to a single locationd restart.
-//  - Runs only in locationd; bails if CLSimulationControllerAdapter or its silo is missing.
-//  - appendSimulatedLocations: (plural, NSArray) is the server-side API. Type-checked at load.
-//  - No UIKit; no engine functions; no work in the constructor beyond scheduling.
+// Safety - notify-state crash canary (com.fembabe.geo.canary), which survives locationd restarts via notifyd (the old
+// file canary couldn't persist in locationd's sandbox, so 4.0.133 crash-looped). We ARM it (state=1) only for the
+// microsecond window around each risky op (hook install; first few coordinate writes) and DISARM it (state=0) right
+// after. If locationd is found with the canary armed at load, we crashed last time -> go dormant. This bounds any
+// crash to exactly one occurrence regardless of locationd's on-demand restart churn.
 #import <Foundation/Foundation.h>
-#import <objc/runtime.h>
-#import <objc/message.h>
 #include <notify.h>
 #include <os/log.h>
 #include <math.h>
 #include <string.h>
-#include <malloc/malloc.h>
-#include <mach/mach.h>
+#include <dlfcn.h>
+#include <stdatomic.h>
 
+#define K_LAT    "com.fembabe.gps.lat"
+#define K_LNG    "com.fembabe.gps.lng"
+#define K_VALID  "com.fembabe.gps.valid"
+#define K_UPD    "com.fembabe.gps.upd"
+#define K_CANARY "com.fembabe.geo.canary"
+#define K_STATUS "com.fembabe.geo.status"
+#define COORD_OFF 0x64            // offset of the CLLocationCoordinate2D (lat,lng) in the out struct
 #define FB_POLL_SECONDS 3.0
-#define K_LAT   "com.fembabe.gps.lat"
-#define K_LNG   "com.fembabe.gps.lng"
-#define K_VALID "com.fembabe.gps.valid"
-#define K_UPD   "com.fembabe.gps.upd"
+#define CANARY_GUARD_WRITES 3     // guard the first N coordinate writes with the canary, then trust the offset
 
 static os_log_t gLog;
 static dispatch_queue_t gQueue;
 static dispatch_source_t gTimer;
-static id gAdapter;             // CLSimulationControllerAdapter singleton (captured via swizzle)
-static id gSilo;                // CLDispatchSilo from +getSilo
-static BOOL gActive;
-static double gLat, gLng;
-static BOOL gDormant;           // crash canary tripped → skip all driving
-static int tLat, tLng, tValid;  // notify tokens for the coordinate channel
-static BOOL gTokensOK;
-static unsigned gDriveCount;    // how many times we drove the sim (for status)
-static int gLastReadOK = -1;    // last fbReadCoord result (for status)
+static int tLat, tLng, tValid, tCanary, tStatus = -1;
+static BOOL gTokensOK, gDormant, gHookInstalled;
+static _Atomic(double) gLat, gLng;
+static _Atomic(int) gHave;         // 1 = a valid virtual coordinate is set
+static _Atomic(unsigned) gWrites;  // number of coordinate rewrites performed
 
-// Selectors on CLSimulationControllerAdapter (server-side — plural locations, NSArray).
-static SEL sAppendLocs, sStartSim, sStopSim, sClearSim, sSetRepeat, sSetInterval;
-// CLLocation
-static SEL sInitLL;
-// CLDispatchSilo
-static SEL sSync;
+typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+typedef int (*CLClientGetLocation_t)(void *client, void *a1, void *out);
+static CLClientGetLocation_t orig_CLClientGetLocation;
 
-static BOOL fbTypesMatch(Class cls, SEL sel, const char *expected, BOOL instance) {
-    Method m = instance ? class_getInstanceMethod(cls, sel) : class_getClassMethod(cls, sel);
-    const char *t = m ? method_getTypeEncoding(m) : NULL;
-    return t && strcmp(t, expected) == 0;
+static void fbCanaryArm(void)    { if (tCanary) notify_set_state(tCanary, 1); }
+static void fbCanaryDisarm(void) { if (tCanary) notify_set_state(tCanary, 0); }
+static BOOL fbCanaryArmed(void)  { uint64_t v = 0; return tCanary && notify_get_state(tCanary, &v) == NOTIFY_STATUS_OK && v != 0; }
+
+static void fbStatus(void) {
+    if (tStatus == -1) { if (notify_register_check(K_STATUS, &tStatus) != NOTIFY_STATUS_OK) tStatus = -2; }
+    if (tStatus < 0) return;
+    uint64_t s = 0;
+    if (gHookInstalled)             s |= 1u << 0;
+    if (gDormant)                   s |= 1u << 1;
+    if (gTokensOK)                  s |= 1u << 2;
+    if (atomic_load(&gHave))        s |= 1u << 3;
+    unsigned w = atomic_load(&gWrites);
+    s |= (uint64_t)(w > 255 ? 255 : w) << 8;
+    notify_set_state(tStatus, s);
+    notify_post(K_STATUS);
 }
 
-// Read the chosen coordinate from the notify-state channel published by FemBabeGeoBridge (SpringBoard). locationd's
-// sandbox blocks the avfcache file, so this is the only channel that reaches us. valid==0 means "off / nothing set".
+// Read the coordinate from the notify-state channel; valid==0 means "off / nothing set".
 static BOOL fbReadCoord(double *outLat, double *outLng) {
     if (!gTokensOK) return NO;
     uint64_t valid = 0;
@@ -83,236 +85,74 @@ static BOOL fbReadCoord(double *outLat, double *outLng) {
     *outLat = lat; *outLng = lng; return YES;
 }
 
-static id fbMakeLocation(double lat, double lng) {
-    Class cl = NSClassFromString(@"CLLocation");
-    if (!cl) return nil;
-    id alloc = ((id (*)(id, SEL))objc_msgSend)((id)cl, @selector(alloc));
-    return ((id (*)(id, SEL, double, double))objc_msgSend)(alloc, sInitLL, lat, lng);
-}
-
-// Crash canary, in locationd's own (sandbox-allowed) temp dir.
-static NSString *fbCanaryPath(void) {
-    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"fb_geo_canary"];
-}
-static void fbCanarySet(void) {
-    [@"1" writeToFile:fbCanaryPath() atomically:YES encoding:NSUTF8StringEncoding error:nil];
-}
-static void fbCanaryClear(void) {
-    [[NSFileManager defaultManager] removeItemAtPath:fbCanaryPath() error:nil];
-}
-static BOOL fbCanaryPresent(void) {
-    return [[NSFileManager defaultManager] fileExistsAtPath:fbCanaryPath()];
-}
-
-// Run a block on the silo queue (serialized with locationd's location pipeline).
-static void fbOnSilo(void (^block)(void)) {
-    if (!gSilo) { block(); return; }
-    ((void (*)(id, SEL, id))objc_msgSend)(gSilo, sSync, block);
-}
-
-// Publish our own state so it can be read from any process (notifyd keeps the state even after locationd idles out).
-// bit0 = adapter captured, bit1 = dormant, bit2 = tokens ok, bit3 = lastReadOK, bits[8:15] = drive count (saturating).
-static void fbStatus(void) {
-    uint64_t s = 0;
-    if (gAdapter)   s |= 1u << 0;
-    if (gDormant)   s |= 1u << 1;
-    if (gTokensOK)  s |= 1u << 2;
-    if (gLastReadOK == 1) s |= 1u << 3;
-    s |= (uint64_t)(gDriveCount > 255 ? 255 : gDriveCount) << 8;
-    static int tStatus = -1;
-    if (tStatus == -1) { if (notify_register_check("com.fembabe.geo.status", &tStatus) != NOTIFY_STATUS_OK) tStatus = -2; }
-    if (tStatus >= 0) { notify_set_state(tStatus, s); notify_post("com.fembabe.geo.status"); }
-}
-
-static void fbStopOnSilo(void) {
-    if (!gAdapter || !gActive) return;
-    ((void (*)(id, SEL))objc_msgSend)(gAdapter, sStopSim);
-    ((void (*)(id, SEL))objc_msgSend)(gAdapter, sClearSim);
-    gActive = NO;
-    os_log(gLog, "FemBabeGeo: simulation stopped");
-}
-
-static void fbApply(void) {
-    if (gDormant) { fbStatus(); return; }
-    if (!gAdapter) { fbStatus(); return; }  // captured by the beginService swizzle on a fresh locationd start
-
+static void fbRefresh(void) {
     double lat = 0, lng = 0;
-    BOOL have = fbReadCoord(&lat, &lng);
-    gLastReadOK = have ? 1 : 0;
-    fbStatus();
-
-    fbOnSilo(^{
-        if (!have) { fbStopOnSilo(); return; }
-        if (gActive && lat == gLat && lng == gLng) return;
-
-        id loc = fbMakeLocation(lat, lng);
-        if (!loc) { os_log_error(gLog, "FemBabeGeo: could not build CLLocation"); return; }
-        id arr = ((id (*)(id, SEL, id))objc_msgSend)((id)[NSArray class], @selector(arrayWithObject:), loc);
-
-        fbCanarySet();
-
-        ((void (*)(id, SEL))objc_msgSend)(gAdapter, sStopSim);
-        ((void (*)(id, SEL))objc_msgSend)(gAdapter, sClearSim);
-        ((void (*)(id, SEL, id))objc_msgSend)(gAdapter, sAppendLocs, arr);
-        if (sSetRepeat)   ((void (*)(id, SEL, unsigned char))objc_msgSend)(gAdapter, sSetRepeat, 1);
-        if (sSetInterval) ((void (*)(id, SEL, double))objc_msgSend)(gAdapter, sSetInterval, 1.0);
-        ((void (*)(id, SEL))objc_msgSend)(gAdapter, sStartSim);
-
-        fbCanaryClear();
-
-        gActive = YES; gLat = lat; gLng = lng; gDriveCount++;
-        os_log(gLog, "FemBabeGeo: simulating %.6f, %.6f", lat, lng);
-    });
+    if (fbReadCoord(&lat, &lng)) { atomic_store(&gLat, lat); atomic_store(&gLng, lng); atomic_store(&gHave, 1); }
+    else { atomic_store(&gHave, 0); }
     fbStatus();
 }
 
-// --- Swizzle to capture the live adapter singleton ---
-
-static IMP sOrigBeginService;
-
-static void fbSwizzledBeginService(id self, SEL _cmd) {
-    ((void (*)(id, SEL))sOrigBeginService)(self, _cmd);
-    if (!gAdapter) {
-        gAdapter = self;
-        os_log(gLog, "FemBabeGeo: captured CLSimulationControllerAdapter via beginService");
-        dispatch_async(gQueue, ^{ fbApply(); });
+// The hook: let locationd fill *out, then overwrite the coordinate with the virtual one.
+static int fb_CLClientGetLocation(void *client, void *a1, void *out) {
+    int r = orig_CLClientGetLocation(client, a1, out);
+    if (r == 1 && out && !gDormant && atomic_load(&gHave)) {
+        double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
+        unsigned n = atomic_fetch_add(&gWrites, 1);
+        BOOL guard = (n < CANARY_GUARD_WRITES);
+        if (guard) fbCanaryArm();
+        *(double *)((char *)out + COORD_OFF)       = lat;
+        *(double *)((char *)out + COORD_OFF + 0x8) = lng;
+        if (guard) { fbCanaryDisarm(); if (n == 0) os_log(gLog, "FemBabeGeo: rewrote fix -> %.6f, %.6f", lat, lng); }
     }
+    return r;
 }
 
 __attribute__((constructor)) static void FBGeoInit(void) {
     @autoreleasepool {
-        NSString *proc = NSProcessInfo.processInfo.processName;
-        if (![proc isEqualToString:@"locationd"]) return;
-
+        if (![NSProcessInfo.processInfo.processName isEqualToString:@"locationd"]) return;
         gLog = os_log_create("com.fembabe.geo", "gps");
 
-        // Crash canary: if we crashed locationd last time, go dormant.
-        if (fbCanaryPresent()) {
-            fbCanaryClear();
+        // Canary token first, so we can detect a prior crash.
+        if (notify_register_check(K_CANARY, &tCanary) != NOTIFY_STATUS_OK) tCanary = 0;
+        if (fbCanaryArmed()) {
+            // Crashed last launch. Stay dormant on EVERY subsequent launch (leave the canary armed) so we can never
+            // crash-loop — one crash maximum, ever. Recovery is a deliberate clear of K_CANARY (next build / tooling).
             gDormant = YES;
-            os_log_error(gLog, "FemBabeGeo: crash canary detected — going dormant this launch");
+            os_log_error(gLog, "FemBabeGeo: crash canary armed — permanently dormant until K_CANARY is cleared");
+            fbStatus();
             return;
         }
 
-        Class adapterCls = NSClassFromString(@"CLSimulationControllerAdapter");
-        if (!adapterCls) {
-            os_log_error(gLog, "FemBabeGeo: CLSimulationControllerAdapter not found");
-            return;
-        }
-
-        Class siloCls = NSClassFromString(@"CLDispatchSilo");
-        if (!siloCls) {
-            os_log_error(gLog, "FemBabeGeo: CLDispatchSilo not found");
-            return;
-        }
-
-        Class locCls = NSClassFromString(@"CLLocation");
-        if (!locCls) return;
-
-        // Server-side adapter selectors.
-        sAppendLocs = @selector(appendSimulatedLocations:);
-        sStartSim   = @selector(startLocationSimulation);
-        sStopSim    = @selector(stopLocationSimulation);
-        sClearSim   = @selector(clearSimulatedLocations);
-        sSetRepeat  = @selector(setLocationRepeatBehavior:);
-        sSetInterval = @selector(setLocationInterval:);
-        sInitLL     = @selector(initWithLatitude:longitude:);
-        sSync       = @selector(sync:);
-
-        // Type-check required selectors on the adapter.
-        if (!fbTypesMatch(adapterCls, sAppendLocs, "v24@0:8@16", YES) ||
-            !fbTypesMatch(adapterCls, sStartSim,   "v16@0:8",    YES) ||
-            !fbTypesMatch(adapterCls, sStopSim,    "v16@0:8",    YES) ||
-            !fbTypesMatch(adapterCls, sClearSim,   "v16@0:8",    YES)) {
-            os_log_error(gLog, "FemBabeGeo: adapter selector type mismatch");
-            return;
-        }
-
-        // Optional tuning selectors.
-        if (!fbTypesMatch(adapterCls, sSetRepeat,   "v20@0:8C16", YES)) sSetRepeat = NULL;
-        if (!fbTypesMatch(adapterCls, sSetInterval, "v24@0:8d16", YES)) sSetInterval = NULL;
-
-        // CLLocation initWithLatitude:longitude:
-        if (!fbTypesMatch(locCls, sInitLL, "@32@0:8d16d24", YES)) {
-            os_log_error(gLog, "FemBabeGeo: CLLocation initWithLatitude:longitude: type mismatch");
-            return;
-        }
-
-        // CLDispatchSilo sync: — takes a void block.
-        if (!fbTypesMatch(siloCls, sSync, "v24@0:8@?16", YES)) {
-            os_log_error(gLog, "FemBabeGeo: CLDispatchSilo sync: type mismatch");
-            return;
-        }
-
-        // Get the silo.
-        SEL getSiloSel = @selector(getSilo);
-        if (![adapterCls respondsToSelector:getSiloSel]) {
-            os_log_error(gLog, "FemBabeGeo: +getSilo missing");
-            return;
-        }
-        gSilo = ((id (*)(id, SEL))objc_msgSend)((id)adapterCls, getSiloSel);
-        if (!gSilo) {
-            os_log_error(gLog, "FemBabeGeo: +getSilo returned nil");
-            return;
-        }
-        os_log(gLog, "FemBabeGeo: got silo %{public}@", [gSilo class]);
-
-        gQueue = dispatch_queue_create("com.fembabe.geo", DISPATCH_QUEUE_SERIAL);
-
-        // Swizzle -[CLSimulationControllerAdapter beginService] to capture the singleton.
-        // locationd creates one instance and calls beginService on it during startup.
-        Method origMethod = class_getInstanceMethod(adapterCls, @selector(beginService));
-        if (origMethod) {
-            sOrigBeginService = method_getImplementation(origMethod);
-            method_setImplementation(origMethod, (IMP)fbSwizzledBeginService);
-            os_log(gLog, "FemBabeGeo: swizzled beginService, waiting for adapter");
-        } else {
-            os_log_error(gLog, "FemBabeGeo: beginService not found on adapter");
-            return;
-        }
-
-        // Also try to grab an existing instance if beginService already ran before our dylib loaded.
-        // The adapter may already exist — scan for it.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), gQueue, ^{
-            if (gAdapter) return; // already captured by swizzle
-            // Fallback: enumerate live instances of the adapter class.
-            // objc_enumerateClasses is not available, but we can try the class's sharedInstance pattern.
-            SEL sharedSel = @selector(sharedInstance);
-            if ([adapterCls respondsToSelector:sharedSel]) {
-                id shared = ((id (*)(id, SEL))objc_msgSend)((id)adapterCls, sharedSel);
-                if (shared) {
-                    gAdapter = shared;
-                    os_log(gLog, "FemBabeGeo: captured adapter via +sharedInstance");
-                    fbApply();
-                    return;
-                }
-            }
-            os_log(gLog, "FemBabeGeo: adapter not yet available, will apply on first notify");
-        });
-
-        // Coordinate channel: FemBabeGeoBridge (SpringBoard) publishes lat/lng/valid as notify state (the file is
-        // sandbox-blocked here) and posts com.fembabe.gps.upd on change. Register the state tokens and re-read on upd.
         gTokensOK = (notify_register_check(K_LAT, &tLat) == NOTIFY_STATUS_OK) &&
                     (notify_register_check(K_LNG, &tLng) == NOTIFY_STATUS_OK) &&
                     (notify_register_check(K_VALID, &tValid) == NOTIFY_STATUS_OK);
-        if (!gTokensOK) os_log_error(gLog, "FemBabeGeo: notify token registration failed");
 
+        // Resolve MSHookFunction (ellekit) and the target export at runtime — no link-time dependency.
+        MSHookFunction_t MSHookFunction = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+        void *target = dlsym(RTLD_DEFAULT, "CLClientGetLocation");
+        if (!MSHookFunction || !target) {
+            os_log_error(gLog, "FemBabeGeo: MSHookFunction=%p CLClientGetLocation=%p — cannot hook", MSHookFunction, target);
+            fbStatus();
+            return;
+        }
+
+        fbCanaryArm();  // guard the install itself
+        MSHookFunction(target, (void *)fb_CLClientGetLocation, (void **)&orig_CLClientGetLocation);
+        fbCanaryDisarm();
+        gHookInstalled = (orig_CLClientGetLocation != NULL);
+        os_log(gLog, "FemBabeGeo: v3 delivery hook installed=%d (CLClientGetLocation)", gHookInstalled);
+
+        gQueue = dispatch_queue_create("com.fembabe.geo", DISPATCH_QUEUE_SERIAL);
         int token;
-        notify_register_dispatch(K_UPD, &token, gQueue, ^(int t) {
-            (void)t;
-            @autoreleasepool { fbApply(); }
-        });
+        notify_register_dispatch(K_UPD, &token, gQueue, ^(int t){ (void)t; @autoreleasepool { fbRefresh(); } });
+        dispatch_async(gQueue, ^{ @autoreleasepool { fbRefresh(); } });
 
-        // Backstop poll.
         gTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gQueue);
-        dispatch_source_set_timer(gTimer,
-                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FB_POLL_SECONDS * NSEC_PER_SEC)),
-                                  (uint64_t)(FB_POLL_SECONDS * NSEC_PER_SEC),
-                                  (uint64_t)(0.5 * NSEC_PER_SEC));
-        dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { fbApply(); } });
+        dispatch_source_set_timer(gTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(FB_POLL_SECONDS * NSEC_PER_SEC)),
+                                  (uint64_t)(FB_POLL_SECONDS * NSEC_PER_SEC), (uint64_t)(0.5 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { fbRefresh(); } });
         dispatch_resume(gTimer);
 
         fbStatus();
-        os_log(gLog, "FemBabeGeo: v2.3 installed in locationd (swizzle capture + status)");
     }
 }
