@@ -487,7 +487,12 @@ static void themeView(UIView *v){
   UIButton *b=(id)v;
   for(NSNumber *state in @[@0,@1,@2,@4]){NSString *old=[b titleForState:state.unsignedIntegerValue];if(old){NSString *updated=brandText(old);if(![updated isEqualToString:old])[b setTitle:updated forState:state.unsignedIntegerValue];if(paymentText(updated))b.hidden=YES;}}
   if([[b titleForState:UIControlStateNormal].lowercaseString containsString:@"contact support"]){
+   // Custom build (no support button): hidden, transparent and untappable.
    [b removeTarget:nil action:NULL forControlEvents:UIControlEventTouchUpInside];
+   b.hidden=YES;b.alpha=0;b.userInteractionEnabled=NO;
+   return;
+  }
+  if(0){
    // Route only this tweak-owned button; no global URL interception.
    Class c=NSClassFromString(@"AVSPresentationController");id target=get(c,"shared");
    if(target)[b addTarget:target action:sel_registerName("fembabeOpenSupport") forControlEvents:UIControlEventTouchUpInside];
