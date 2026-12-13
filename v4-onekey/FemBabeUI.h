@@ -1918,6 +1918,18 @@ static NSDictionary *perMediaSnapshot(id o){
  if(mot&&strcmp(method_getTypeEncoding(mot),"B16@0:8")==0)d[@"motOn"]=@(((BOOL(*)(id,SEL))objc_msgSend)(o,sel_registerName("_avs_cfg_motOn")));
  return d;
 }
+// The camera side applies zoom/rotation/pan from a packed state the engine publishes in -postTransformNotify (verified:
+// its apply routine AVServicesd+0x1a93b8, used by rotate/reset, resets transformRetryN, calls the same publish step and
+// re-posts from a timer). Setting the overlay values alone changed the panel but not the picture.
+static void perMediaPublishTransform(id o){
+ SEL post=sel_registerName("postTransformNotify"),retry=sel_registerName("setTransformRetryN:");
+ Method pm=class_getInstanceMethod(object_getClass(o),post),rm=class_getInstanceMethod(object_getClass(o),retry);
+ if(!pm||strcmp(method_getTypeEncoding(pm),"v16@0:8")!=0)return;
+ const char *rt=rm?method_getTypeEncoding(rm):NULL;
+ if(rt&&strcmp(rt,"v24@0:8q16")==0)((void(*)(id,SEL,long long))objc_msgSend)(o,retry,0);
+ else if(rt&&strcmp(rt,"v20@0:8i16")==0)((void(*)(id,SEL,int))objc_msgSend)(o,retry,0);
+ @try{((void(*)(id,SEL))objc_msgSend)(o,post);}@catch(__unused NSException *e){}
+}
 static void perMediaApply(id o,NSDictionary *d){
  BOOL changed=NO;
  for(NSString *k in perMediaDoubles()){
@@ -1940,6 +1952,12 @@ static void perMediaApply(id o,NSDictionary *d){
   @try{((void(*)(id,SEL,id))objc_msgSend)(o,toggle,sw);}@catch(__unused NSException *e){}
  }
  if(changed&&[o respondsToSelector:sel_registerName("persistTransformPrefs")])((void(*)(id,SEL))objc_msgSend)(o,sel_registerName("persistTransformPrefs"));
+ if(changed){
+  // Publish now and twice more shortly after (the engine's own apply also re-posts from a timer).
+  perMediaPublishTransform(o);
+  __weak id weak=o;
+  for(int i=1;i<=2;i++)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,i*250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{id x=weak;if(x)perMediaPublishTransform(x);});
+ }
 }
 static void perMediaSave(void){
  NSDictionary *copy=[perMediaStore copy];
