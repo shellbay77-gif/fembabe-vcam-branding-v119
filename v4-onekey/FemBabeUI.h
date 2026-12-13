@@ -1848,6 +1848,24 @@ static BOOL galleryReady(void){
 // open and stamps every stored frame (_latestFrameStoreTime, CACurrentMediaTime clock - verified live). Running with
 // a frame stored in the last 1.5 s = a live stream is ready to inject, so the camera floor applies on an app's first
 // open in USB mode too (it only covered gallery before). Ivars are read by name with their types checked.
+// A typed BOOL ivar of the class's +shared instance; NO when anything doesn't match.
+static BOOL sharedBoolIvar(NSString *className,const char *name){
+ Class cls=NSClassFromString(className);
+ if(!cls||![cls respondsToSelector:sel_registerName("shared")])return NO;
+ id shared=((id(*)(id,SEL))objc_msgSend)(cls,sel_registerName("shared"));
+ Ivar iv=shared?class_getInstanceVariable(cls,name):NULL;
+ const char *type=iv?ivar_getTypeEncoding(iv):NULL;
+ if(!type||strcmp(type,"B")!=0)return NO;
+ return *(BOOL *)((uint8_t *)(__bridge void *)shared+ivar_getOffset(iv));
+}
+// Measured live (4.0.126): in USB mode the engine stops pulling frames as soon as no camera is open, so "frames in
+// the last 1.5 s" was already off when an app opened its camera - the app's 15 fps minimum went through again. The
+// PC link itself stays up (PC page: iPhone CONNECTED): AVSLocalTransport running + client connected + handshake
+// complete, or AVSStreamTransport connected for Wi-Fi. Ready while that link is up; fresh frames remain a backup.
+static BOOL remoteLinkReady(void){
+ if(sharedBoolIvar(@"AVSLocalTransport","_isRunning")&&sharedBoolIvar(@"AVSLocalTransport","_isClientConnected")&&sharedBoolIvar(@"AVSLocalTransport","_handshakeComplete"))return YES;
+ return sharedBoolIvar(@"AVSStreamTransport","_isConnected");
+}
 static BOOL remoteStreamReady(void){
  Class cls=NSClassFromString(@"AVSRemoteDataProvider");
  if(!cls||![cls respondsToSelector:sel_registerName("shared")])return NO;
@@ -1872,7 +1890,7 @@ static void startReadinessPublisher(void){
  dispatch_source_set_event_handler(timer,^{
   if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
   BOOL ready=NO;
-  @try{ready=(galleryReady()||remoteStreamReady());}@catch(__unused NSException *e){ready=NO;}
+  @try{ready=(galleryReady()||remoteLinkReady()||remoteStreamReady());}@catch(__unused NSException *e){ready=NO;}
   if(ready){
    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
    if(notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK)lastReady=1;
