@@ -27,6 +27,7 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
+#include <stdint.h>
 
 #define K_LAT    "com.fembabe.gps.lat"
 #define K_LNG    "com.fembabe.gps.lng"
@@ -92,9 +93,26 @@ static void fbRefresh(void) {
     fbStatus();
 }
 
+// One-shot: capture the per-client push handler (client+0xf8) and CoreLocation's base, publish via notify so we can
+// identify the push-delivery function offline. Read-only; runs inside our already-stable hook (no live instrumentation).
+static atomic_flag gCapturedHandler = ATOMIC_FLAG_INIT;
+static void fbCaptureHandler(void *client) {
+    if (atomic_flag_test_and_set(&gCapturedHandler)) return;
+    uint64_t cb = 0; memcpy(&cb, (char *)client + 0xf8, 8);
+    uint64_t clbase = 0;
+    Dl_info info;
+    if (orig_CLClientGetLocation && dladdr((void *)orig_CLClientGetLocation, &info)) clbase = (uint64_t)(uintptr_t)info.dli_fbase;
+    int tCb = -1, tBase = -1;
+    if (notify_register_check("com.fembabe.geo.cbptr", &tCb) == NOTIFY_STATUS_OK) { notify_set_state(tCb, cb); }
+    if (notify_register_check("com.fembabe.geo.clbase", &tBase) == NOTIFY_STATUS_OK) { notify_set_state(tBase, clbase); }
+    notify_post("com.fembabe.geo.status");
+    os_log(gLog, "FemBabeGeo: push handler cb=%p clbase=%p", (void *)cb, (void *)clbase);
+}
+
 // The hook: let locationd fill *out, then overwrite the coordinate with the virtual one.
 static int fb_CLClientGetLocation(void *client, void *a1, void *out) {
     int r = orig_CLClientGetLocation(client, a1, out);
+    if (client) fbCaptureHandler(client);
     if (r == 1 && out && !gDormant && atomic_load(&gHave)) {
         double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
         unsigned n = atomic_fetch_add(&gWrites, 1);
