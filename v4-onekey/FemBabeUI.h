@@ -1777,6 +1777,55 @@ static void installGalleryDecodeSize(const void *avsBase){
  origSetCurrentZoom=(void(*)(id,SEL,double))method_setImplementation(zoom,(IMP)setCurrentZoomHook);
  hookFunction(create,(void *)decoderCreateHook,(void **)&origDecoderCreate);
 }
+// ---- Gallery readiness (first-open smoothness) ----
+// The camera floor (FemBabeDaemonFPS) applied only while the engine's activity heartbeat (com.apple.avfcache.inj)
+// was fresh - i.e. while frames were already flowing. An app opening its camera for the first time configures it
+// BEFORE injection starts (measured 2026-12-12: DoorDash's 15/30 request read with a 32 s old heartbeat), so the
+// first session ran unclamped and stuttered until the user backed out and in. This publishes a separate, expiring
+// "gallery injection ready" state from the engine's own provider state - before any camera opens:
+//   ready = +[AVSLocalDataProvider shared].isActive, its currentMediaPath exists on disk, and for a video its frame
+//           reader is loaded.
+// State = session generation << 32 | uptime stamp (0.1 s), refreshed every second while ready, cleared at once when
+// not ready; consumers treat it as expired after 3 s (covers a SpringBoard crash/restart). The activity heartbeat
+// is left untouched.
+#define FB_READY_NOTIFY "com.apple.avfcache.fbready"
+static BOOL galleryReady(void){
+ Class cls=NSClassFromString(@"AVSLocalDataProvider");
+ if(!cls||![cls respondsToSelector:sel_registerName("shared")])return NO;
+ id provider=((id(*)(id,SEL))objc_msgSend)(cls,sel_registerName("shared"));
+ if(!provider)return NO;
+ SEL isActive=sel_registerName("isActive"),isVideo=sel_registerName("isVideo"),path=sel_registerName("currentMediaPath");
+ if(![provider respondsToSelector:isActive]||![provider respondsToSelector:path])return NO;
+ if(!((BOOL(*)(id,SEL))objc_msgSend)(provider,isActive))return NO;
+ id media=((id(*)(id,SEL))objc_msgSend)(provider,path);
+ if(![media isKindOfClass:NSString.class]||![NSFileManager.defaultManager fileExistsAtPath:media])return NO;
+ if([provider respondsToSelector:isVideo]&&((BOOL(*)(id,SEL))objc_msgSend)(provider,isVideo)){
+  Ivar reader=class_getInstanceVariable(cls,"_assetReader");
+  if(!reader||!object_getIvar(provider,reader))return NO;   // video selected but not loaded yet
+ }
+ return YES;
+}
+static void startReadinessPublisher(void){
+ static dispatch_source_t timer;static int token=-1;static uint64_t generation;static int lastReady=-1;
+ if(timer)return;
+ generation=(uint64_t)(arc4random()|1u);
+ dispatch_queue_t q=dispatch_queue_create("com.fembabe.readiness",DISPATCH_QUEUE_SERIAL);
+ timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,q);
+ dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,15*(int64_t)NSEC_PER_SEC),NSEC_PER_SEC,100*NSEC_PER_MSEC);   // not during SpringBoard start-up
+ dispatch_source_set_event_handler(timer,^{
+  if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
+  BOOL ready=NO;
+  @try{ready=galleryReady();}@catch(__unused NSException *e){ready=NO;}
+  if(ready){
+   uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
+   if(notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK)lastReady=1;
+  }else if(lastReady!=0){
+   if(notify_set_state(token,0)==NOTIFY_STATUS_OK)lastReady=0;
+  }
+ });
+ dispatch_resume(timer);
+}
+// ---- end gallery readiness ----
 static void install(unsigned attempt){
  installFloatingFirstFrame();
  Class c=NSClassFromString(@"AVSPresentationController");
@@ -1829,6 +1878,7 @@ static void install(unsigned attempt){
    installPullRateFloor(avsImageBase);
    installGalleryDecodeSize(avsImageBase);
    installCropFirstPreview(avsImageBase);
+   startReadinessPublisher();
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);

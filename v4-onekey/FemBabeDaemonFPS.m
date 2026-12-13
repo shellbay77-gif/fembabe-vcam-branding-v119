@@ -46,8 +46,21 @@ static BOOL FBInjecting(void) {
     return (uint32_t)(now - stamp) <= 30;
 }
 
+// "Gallery injection ready" (published by FemBabeOneKey before any camera opens; generation << 32 | uptime stamp in
+// 0.1 s, refreshed every second, 0 when not ready). Lets the FIRST camera configuration of an app qualify too - it is
+// read before injection starts, when the activity heartbeat above is still stale. Expires after 3 s.
+static BOOL FBGalleryReady(void) {
+    static int token = -1;
+    if (token < 0 && notify_register_check("com.apple.avfcache.fbready", &token) != NOTIFY_STATUS_OK) { token = -1; return NO; }
+    uint64_t state = 0;
+    if (notify_get_state(token, &state) != NOTIFY_STATUS_OK || !state || !(state >> 32)) return NO;
+    uint32_t stamp = (uint32_t)state;
+    uint32_t now = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 100000000ull);
+    return (uint32_t)(now - stamp) <= 30;
+}
+
 static BOOL FBShouldHold(void) {
-    if (!FBInjecting()) return NO;
+    if (!FBInjecting() && !FBGalleryReady()) return NO;
     return NSProcessInfo.processInfo.thermalState < NSProcessInfoThermalStateSerious;
 }
 
