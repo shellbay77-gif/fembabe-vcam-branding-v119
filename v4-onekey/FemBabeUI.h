@@ -1649,7 +1649,7 @@ static void installPullRateFloor(const void *avsBase){
 // FB_GALLERY_MAX_PIXELS (memory: the engine keeps a few of these BGRA frames buffered). Same decoder, same format,
 // same pixel path - only the output size changes. A new zoom applies when the decoder is next created (each loop).
 #define FB_GALLERY_MAX_PIXELS 2400000.0
-#define FB_GALLERY_ZOOMED_MAX_PIXELS 3500000.0
+#define FB_GALLERY_FULL_MAX_PIXELS 3500000.0
 #define FB_GALLERY_MAX_ZOOM 3.0
 #if __arm64e__
 #define AVS_GALLERY_DECODER_RET 0x52a1c
@@ -1700,14 +1700,16 @@ static double galleryDecodeScale(double w,double h,double nativeW,double nativeH
  double zoom=fmin(fmax(live,1.0),FB_GALLERY_MAX_ZOOM);
  double k=fill*zoom;
  k=fmin(k,fmin(nativeW/w,nativeH/h));                       // never above the video's own resolution
- // Zoomed tier (video crop-first test): with the zoom now cut from the decoded frame before the ~2 MP handoff, a
- // bigger decode only helps while zoomed in. Above 1.3x zoom AND with healthy memory (kern.memorystatus_level >= 15)
- // the cap is FB_GALLERY_ZOOMED_MAX_PIXELS, otherwise the measured 2.4 MP. Applies when the decoder is next created
- // (each loop), so zoom taps never rebuild it.
- double cap=FB_GALLERY_MAX_PIXELS;
+ // Gallery video decode budget (user's choice 2026-12-12): with healthy memory (kern.memorystatus_level >= 15) the
+ // decoder outputs up to FB_GALLERY_FULL_MAX_PIXELS at every zoom - real pixels from the file, never above the
+ // video's own resolution - so the zoomed preview (cut before the ~2 MP handoff) and shutter photos taken from a
+ // playing video keep more original detail. Measured on the iPhone 11 with a 4K clip: ~+50 MB SpringBoard, 24 fps
+ // held, decode 12-17 ms. Under memory pressure it falls back to fill x zoom capped at 2.4 MP. Applies when the
+ // decoder is next created (each loop), so zoom taps never rebuild it.
  int level=0;size_t size=sizeof level;
- if(live>1.3&&sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)==0&&level>=15)cap=FB_GALLERY_ZOOMED_MAX_PIXELS;
- k=fmin(k,sqrt(cap/(w*h)));                                  // memory cap
+ if(sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)==0&&level>=15)
+  k=fmin(fmin(nativeW/w,nativeH/h),sqrt(FB_GALLERY_FULL_MAX_PIXELS/(w*h)));
+ else k=fmin(k,sqrt(FB_GALLERY_MAX_PIXELS/(w*h)));         // memory cap
  return k>1.02?k:1.0;
 }
 static int32_t decoderCreateHook(CFAllocatorRef allocator,const void *format,CFDictionaryRef spec,CFDictionaryRef attrs,const void *callback,void *out){
