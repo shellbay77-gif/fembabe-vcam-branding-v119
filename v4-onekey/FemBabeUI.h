@@ -1880,6 +1880,111 @@ static BOOL remoteStreamReady(void){
  double t=*(double *)(base+ivar_getOffset(stored)),age=CACurrentMediaTime()-t;
  return t>0&&age>=0&&age<=1.5;
 }
+// Per-media settings (4.0.128). The engine keeps ONE set of transform/filter settings for every media in the
+// "Switch media" list (xform.plist): Keep settings ON carries the current set to the next media, OFF resets it on
+// each switch (traced live: -[AVSAccessibilityOverlay setLastMediaKey:] with the new media, then setCurrentZoom/
+// Rotation/PanX/PanY/FlipH(defaults) in the same instant). Here each media remembers its own: on a switch the
+// outgoing media's values are saved under its key, and the incoming media's saved values (if it has any) are put
+// back through the engine's own setters; a media never adjusted behaves exactly as before. Live Motion goes through
+// the engine's own toggle handler (license check, motion engine apply) with a stand-in switch object. Screen
+// Light, chroma key and background colour stay shared. Saved to /var/tmp/com.apple.avfcache/fb_permedia.plist.
+#define FB_PERMEDIA_PATH @"/var/tmp/com.apple.avfcache/fb_permedia.plist"
+static IMP origSetLastMediaKey;
+static NSMutableDictionary *perMediaStore;
+static Class perMediaSwitchClass;
+static BOOL perMediaSwitchOn(id self,SEL _cmd){return [objc_getAssociatedObject(self,"fbOn") boolValue];}
+static void perMediaSwitchSetOn(id self,SEL _cmd,BOOL on){objc_setAssociatedObject(self,"fbOn",@(on),OBJC_ASSOCIATION_RETAIN_NONATOMIC);}
+static NSArray<NSString *> *perMediaDoubles(void){
+ return @[@"currentZoom",@"currentPanX",@"currentPanY",@"currentBrightness",@"currentContrast",@"currentSaturation",@"currentGamma",
+          @"currentGrain",@"currentBlur",@"currentSharpen",@"currentExposure",@"currentTemperature",@"currentTint",@"currentGrainSize",@"currentGrainRoughness"];
+}
+static NSArray<NSString *> *perMediaBools(void){return @[@"flipHEnabled",@"forceUpright"];}
+static SEL perMediaSetter(NSString *getter){
+ return NSSelectorFromString([NSString stringWithFormat:@"set%@%@:",[[getter substringToIndex:1] uppercaseString],[getter substringFromIndex:1]]);
+}
+static BOOL perMediaTypes(id o,NSString *getter,const char *getType,const char *setType){
+ Method g=class_getInstanceMethod(object_getClass(o),NSSelectorFromString(getter)),s=class_getInstanceMethod(object_getClass(o),perMediaSetter(getter));
+ const char *gt=g?method_getTypeEncoding(g):NULL,*st=s?method_getTypeEncoding(s):NULL;
+ return gt&&st&&strcmp(gt,getType)==0&&strcmp(st,setType)==0;
+}
+static NSDictionary *perMediaSnapshot(id o){
+ NSMutableDictionary *d=[NSMutableDictionary dictionary];
+ for(NSString *k in perMediaDoubles())if(perMediaTypes(o,k,"d16@0:8","v24@0:8d16")){
+  double v=((double(*)(id,SEL))objc_msgSend)(o,NSSelectorFromString(k));if(isfinite(v))d[k]=@(v);
+ }
+ for(NSString *k in perMediaBools())if(perMediaTypes(o,k,"B16@0:8","v20@0:8B16"))d[k]=@(((BOOL(*)(id,SEL))objc_msgSend)(o,NSSelectorFromString(k)));
+ if(perMediaTypes(o,@"currentRotation","i16@0:8","v20@0:8i16"))d[@"currentRotation"]=@(((int(*)(id,SEL))objc_msgSend)(o,sel_registerName("currentRotation")));
+ Method mot=class_getInstanceMethod(object_getClass(o),sel_registerName("_avs_cfg_motOn"));
+ if(mot&&strcmp(method_getTypeEncoding(mot),"B16@0:8")==0)d[@"motOn"]=@(((BOOL(*)(id,SEL))objc_msgSend)(o,sel_registerName("_avs_cfg_motOn")));
+ return d;
+}
+static void perMediaApply(id o,NSDictionary *d){
+ BOOL changed=NO;
+ for(NSString *k in perMediaDoubles()){
+  NSNumber *v=d[k];if(!v||!perMediaTypes(o,k,"d16@0:8","v24@0:8d16"))continue;
+  double now=((double(*)(id,SEL))objc_msgSend)(o,NSSelectorFromString(k));
+  if(now!=v.doubleValue){((void(*)(id,SEL,double))objc_msgSend)(o,perMediaSetter(k),v.doubleValue);changed=YES;}
+ }
+ for(NSString *k in perMediaBools()){
+  NSNumber *v=d[k];if(!v||!perMediaTypes(o,k,"B16@0:8","v20@0:8B16"))continue;
+  if(((BOOL(*)(id,SEL))objc_msgSend)(o,NSSelectorFromString(k))!=v.boolValue){((void(*)(id,SEL,BOOL))objc_msgSend)(o,perMediaSetter(k),v.boolValue);changed=YES;}
+ }
+ NSNumber *r=d[@"currentRotation"];
+ if(r&&perMediaTypes(o,@"currentRotation","i16@0:8","v20@0:8i16")&&((int(*)(id,SEL))objc_msgSend)(o,sel_registerName("currentRotation"))!=r.intValue){
+  ((void(*)(id,SEL,int))objc_msgSend)(o,sel_registerName("setCurrentRotation:"),r.intValue);changed=YES;
+ }
+ NSNumber *mot=d[@"motOn"];SEL toggle=sel_registerName("_avs_cfg_motTogChg:");
+ if(mot&&perMediaSwitchClass&&[o respondsToSelector:toggle]&&[o respondsToSelector:sel_registerName("_avs_cfg_motOn")]
+    &&((BOOL(*)(id,SEL))objc_msgSend)(o,sel_registerName("_avs_cfg_motOn"))!=mot.boolValue){
+  id sw=[[perMediaSwitchClass alloc] init];perMediaSwitchSetOn(sw,NULL,mot.boolValue);
+  @try{((void(*)(id,SEL,id))objc_msgSend)(o,toggle,sw);}@catch(__unused NSException *e){}
+ }
+ if(changed&&[o respondsToSelector:sel_registerName("persistTransformPrefs")])((void(*)(id,SEL))objc_msgSend)(o,sel_registerName("persistTransformPrefs"));
+}
+static void perMediaSave(void){
+ NSDictionary *copy=[perMediaStore copy];
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{[copy writeToFile:FB_PERMEDIA_PATH atomically:YES];});
+}
+static void setLastMediaKeyHook(id self,SEL cmd,id key){
+ id old=nil;
+ @try{if([self respondsToSelector:sel_registerName("lastMediaKey")])old=((id(*)(id,SEL))objc_msgSend)(self,sel_registerName("lastMediaKey"));}@catch(__unused NSException *e){}
+ BOOL switching=[old isKindOfClass:NSString.class]&&[key isKindOfClass:NSString.class]&&![old isEqualToString:key];
+ if(switching){
+  if(!perMediaStore){perMediaStore=[[NSDictionary dictionaryWithContentsOfFile:FB_PERMEDIA_PATH] mutableCopy]?:[NSMutableDictionary dictionary];}
+  @try{perMediaStore[old]=perMediaSnapshot(self);}@catch(__unused NSException *e){}
+  while(perMediaStore.count>64)[perMediaStore removeObjectForKey:perMediaStore.allKeys.firstObject];
+  perMediaSave();
+ }
+ ((void(*)(id,SEL,id))origSetLastMediaKey)(self,cmd,key);
+ if(!switching)return;
+ NSDictionary *saved=perMediaStore[key];
+ if(![saved isKindOfClass:NSDictionary.class])return;                // never adjusted: the engine's own behaviour
+ __weak id weakSelf=self;NSString *wanted=[key copy];
+ void (^apply)(void)=^{
+  id o=weakSelf;if(!o)return;
+  id now=((id(*)(id,SEL))objc_msgSend)(o,sel_registerName("lastMediaKey"));
+  if(![now isKindOfClass:NSString.class]||![now isEqualToString:wanted])return;   // switched on again meanwhile
+  @try{perMediaApply(o,saved);}@catch(__unused NSException *e){}
+ };
+ // After the engine's own reset (same main-queue turn), and once more shortly after in case it lands later.
+ dispatch_async(dispatch_get_main_queue(),apply);
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),apply);
+}
+static void installPerMediaSettings(void){
+ static BOOL done;if(done)return;
+ Class overlay=NSClassFromString(@"AVSAccessibilityOverlay");
+ Method set=overlay?class_getInstanceMethod(overlay,sel_registerName("setLastMediaKey:")):NULL;
+ Method get=overlay?class_getInstanceMethod(overlay,sel_registerName("lastMediaKey")):NULL;
+ if(!set||!get||strcmp(method_getTypeEncoding(set),"v24@0:8@16")!=0||strcmp(method_getTypeEncoding(get),"@16@0:8")!=0)return;
+ done=YES;
+ Class sw=objc_allocateClassPair(NSObject.class,"FBPerMediaSwitch",0);
+ if(sw){
+  class_addMethod(sw,sel_registerName("isOn"),(IMP)perMediaSwitchOn,"B16@0:8");
+  class_addMethod(sw,sel_registerName("setOn:"),(IMP)perMediaSwitchSetOn,"v20@0:8B16");
+  objc_registerClassPair(sw);perMediaSwitchClass=sw;
+ }else perMediaSwitchClass=NSClassFromString(@"FBPerMediaSwitch");
+ origSetLastMediaKey=method_setImplementation(set,(IMP)setLastMediaKeyHook);
+}
 static void startReadinessPublisher(void){
  static dispatch_source_t timer;static int token=-1;static uint64_t generation;static int lastReady=-1;
  if(timer)return;
@@ -1954,6 +2059,7 @@ static void install(unsigned attempt){
    installGalleryDecodeSize(avsImageBase);
    installCropFirstPreview(avsImageBase);
    startReadinessPublisher();
+   installPerMediaSettings();
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
