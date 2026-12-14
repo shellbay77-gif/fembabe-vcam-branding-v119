@@ -27,6 +27,8 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdint.h>
 
 #define K_LAT    "com.fembabe.gps.lat"
 #define K_LNG    "com.fembabe.gps.lng"
@@ -93,8 +95,26 @@ static void fbRefresh(void) {
     fbStatus();
 }
 
+// Diagnostic: record who calls encodeWithCoder (first 4 distinct call sites) so we can tell offline whether these
+// encodes are the app-delivery path or internal archiving. Published as notify state (function return addresses +
+// the containing module base); timing-independent.
+static _Atomic(unsigned) gCallerIdx;
+static void fbCaptureCaller(void *ret) {
+    unsigned i = atomic_fetch_add(&gCallerIdx, 1);
+    if (i >= 4) return;
+    Dl_info info; uint64_t base = 0;
+    if (dladdr(ret, &info)) base = (uint64_t)(uintptr_t)info.dli_fbase;
+    char key[48]; snprintf(key, sizeof key, "com.fembabe.geo.caller%u", i);
+    int t = -1;
+    if (notify_register_check(key, &t) == NOTIFY_STATUS_OK) notify_set_state(t, (uint64_t)(uintptr_t)ret);
+    if (i == 0) { int tb = -1; if (notify_register_check("com.fembabe.geo.callerbase", &tb) == NOTIFY_STATUS_OK) notify_set_state(tb, base); }
+    notify_post(K_STATUS);
+    os_log(gLog, "FemBabeGeo: encode caller[%u] ret=%p base=%p", i, ret, (void *)base);
+}
+
 // --- Push path: -[CLLocation encodeWithCoder:] ---
 static void fb_encodeWithCoder(id self, SEL _cmd, id coder) {
+    fbCaptureCaller(__builtin_return_address(0));
     if (!gDormant && atomic_load(&gHave)) {
         CLLocation *real = (CLLocation *)self;
         CLLocationCoordinate2D rc = real.coordinate;
