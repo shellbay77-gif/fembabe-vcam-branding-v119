@@ -143,37 +143,44 @@ static CLLocation *fbFakeFrom(CLLocation *real) {
 }
 
 // --- THE chokepoint: location ingestion into CLLocationManager ---
+// Builds the replacement for whatever onClientEventLocation: delivers: on iOS 18 the arg is an NSArray of CLLocation
+// (confirmed live: argcls == __NSArrayM); older paths pass a single CLLocation. Returns nil if nothing to swap.
+static id fbReplacementFor(id location) {
+    if ([location isKindOfClass:[CLLocation class]]) return fbFakeFrom((CLLocation *)location);
+    if ([location isKindOfClass:[NSArray class]]) {
+        NSArray *arr = (NSArray *)location;
+        if (!arr.count) return nil;
+        NSMutableArray *fakes = [NSMutableArray arrayWithCapacity:arr.count];
+        BOOL any = NO;
+        for (id o in arr) {
+            if ([o isKindOfClass:[CLLocation class]]) { CLLocation *f = fbFakeFrom((CLLocation *)o); [fakes addObject:(f ?: o)]; if (f) any = YES; }
+            else [fakes addObject:o];
+        }
+        return any ? fakes : nil;
+    }
+    return nil;
+}
+
 static void fb_onClientEventLocation(id self, SEL _cmd, id location, BOOL forceMapMatching, id type) {
     atomic_fetch_add(&gFires, 1);
     BOOL active = fbActive();
-    BOOL isCL = location && [location isKindOfClass:[CLLocation class]];
-    if (active && isCL) {
-        CLLocation *fake = fbFakeFrom((CLLocation *)location);
-        fbDiag(location, active, isCL, fake != nil, NO);
-        if (fake) { atomic_fetch_add(&gSwaps, 1); gOrig_onClientEventLocation(self, _cmd, fake, forceMapMatching, type); return; }
-    } else {
-        fbDiag(location, active, isCL, NO, NO);
+    id replacement = (active && location) ? fbReplacementFor(location) : nil;
+    fbDiag(location, active, [location isKindOfClass:[CLLocation class]] || [location isKindOfClass:[NSArray class]], replacement != nil, NO);
+    if (replacement) {
+        atomic_fetch_add(&gSwaps, 1);
+        gOrig_onClientEventLocation(self, _cmd, replacement, forceMapMatching, type);
+        return;
     }
     gOrig_onClientEventLocation(self, _cmd, location, forceMapMatching, type);
 }
 
 // --- Batched (deferred) updates: swap every CLLocation in the batch array ---
 static void fb_onClientEventBatch(id self, SEL _cmd, id batch) {
-    if (tDFlag >= 0) { uint64_t f = 8; notify_set_state(tDFlag, f); }
+    if (tDFlag >= 0) notify_set_state(tDFlag, 8);
     if (fbActive() && batch) {
         @try {
-            if ([batch isKindOfClass:[NSArray class]]) {
-                NSArray *arr = (NSArray *)batch;
-                if (arr.count) {
-                    NSMutableArray *fakes = [NSMutableArray arrayWithCapacity:arr.count];
-                    BOOL any = NO;
-                    for (id o in arr) {
-                        if ([o isKindOfClass:[CLLocation class]]) { [fakes addObject:fbFakeFrom((CLLocation *)o)]; any = YES; }
-                        else [fakes addObject:o];
-                    }
-                    if (any) { gOrig_onClientEventBatch(self, _cmd, fakes); return; }
-                }
-            }
+            id replacement = fbReplacementFor(batch);
+            if (replacement) { atomic_fetch_add(&gSwaps, 1); gOrig_onClientEventBatch(self, _cmd, replacement); return; }
         } @catch (__unused id e) {}
     }
     gOrig_onClientEventBatch(self, _cmd, batch);
