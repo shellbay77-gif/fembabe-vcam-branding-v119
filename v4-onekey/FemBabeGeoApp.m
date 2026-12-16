@@ -49,6 +49,15 @@
 #define FB_POLL 3.0
 #define FB_SCHED 1.0
 #define FB_JITTER_DEFAULT_M 2.5
+#define FB_BUILD 145
+// Per-bundle diagnostics: keyed by bundle id so Sygic's state is readable without attaching Frida to Sygic, and never
+// overwritten by another app. Keys: com.fembabe.ga.<bundleid>.{boot,inst,hb,lat,lng,loc}
+//   boot = FB_BUILD once the constructor ran (proves the dylib executes in this bundle)
+//   inst = install bitmask: b0 tokensOK, b1 onClientEventLocation hooked, b2 CLUpdate.location hooked,
+//          b3 startUpdatingLocation hooked, b4 location-getter hooked
+//   hb   = heartbeat counter (3s timer) - proves the dylib is alive even with no location activity
+//   lat/lng = the coordinate this process read locally (double bits), when active
+//   loc  = packed: fires[0:15] swaps[16:31] pushes[32:47] tracked[48:55] updReads[56:62] active(b63)
 
 static os_log_t gLog;
 static dispatch_queue_t gQ;
@@ -59,8 +68,16 @@ static BOOL gTokensOK;
 static _Atomic(double) gLat, gLng;
 static _Atomic(double) gJitterM = FB_JITTER_DEFAULT_M;
 static _Atomic(int) gHave;
-static _Atomic(unsigned) gFires, gSwaps, gUpdReads, gPushes;
+static _Atomic(unsigned) gFires, gSwaps, gUpdReads, gPushes, gHb;
 static uint64_t gProcName8;
+
+// per-bundle diagnostic tokens
+static char gKeyPfx[160];
+static int tBoot = -1, tInst = -1, tHb = -1, tPLat = -1, tPLng = -1, tLoc = -1;
+static int fbRegPfx(const char *suffix) {
+    char k[200]; snprintf(k, sizeof k, "%s%s", gKeyPfx, suffix);
+    int t = -1; return (notify_register_check(k, &t) == NOTIFY_STATUS_OK) ? t : -1;
+}
 
 static NSHashTable *gManagers;          // weakly-held CLLocationManagers that have startUpdatingLocation/requestLocation
 static SEL gSelOnClientEvent;
@@ -110,8 +127,29 @@ static void fbRefresh(void) {
     if (tJit >= 0) { uint64_t jb = 0; double jm = 0;
         if (notify_get_state(tJit, &jb) == NOTIFY_STATUS_OK) { memcpy(&jm, &jb, 8);
             if (isfinite(jm) && jm >= 0.0 && jm <= 1000.0 && jb != 0) atomic_store(&gJitterM, jm); } }
+    if (tHb >= 0) notify_set_state(tHb, atomic_fetch_add(&gHb, 1) + 1);   // heartbeat: proves the dylib is alive here
+    fbPublishProc();
 }
 static BOOL fbActive(void) { return atomic_load(&gHave) != 0; }
+
+// Publish this process's own diagnostic state under its bundle-id key prefix.
+static void fbPublishProc(void) {
+    if (tLoc >= 0) {
+        uint64_t v = (uint64_t)(atomic_load(&gFires) & 0xffff)
+                   | ((uint64_t)(atomic_load(&gSwaps) & 0xffff) << 16)
+                   | ((uint64_t)(atomic_load(&gPushes) & 0xffff) << 32)
+                   | ((uint64_t)((gManagers ? gManagers.count : 0) & 0xff) << 48)
+                   | ((uint64_t)(atomic_load(&gUpdReads) & 0x7f) << 56)
+                   | ((uint64_t)(fbActive() ? 1 : 0) << 63);
+        notify_set_state(tLoc, v);
+    }
+    if (fbActive()) {
+        double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
+        uint64_t ul, un; memcpy(&ul, &lat, 8); memcpy(&un, &lng, 8);
+        if (tPLat >= 0) notify_set_state(tPLat, ul);
+        if (tPLng >= 0) notify_set_state(tPLng, un);
+    }
+}
 
 static void fbDiag(id arg, BOOL active, BOOL handled, BOOL built, BOOL batch) {
     if (tDFire >= 0)  notify_set_state(tDFire, atomic_load(&gFires));
@@ -287,6 +325,19 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
             fbSwizzle(clvisit, @selector(horizontalAccuracy), (IMP)fb_visitHAcc, &gOrig_visitHAcc);
         }
 
+        // per-bundle diagnostics: boot record + install bitmask (set up before the timers so the heartbeat can publish).
+        NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: proc;
+        snprintf(gKeyPfx, sizeof gKeyPfx, "com.fembabe.ga.%s.", [bid UTF8String]);
+        tBoot = fbRegPfx("boot"); tInst = fbRegPfx("inst"); tHb = fbRegPfx("hb");
+        tPLat = fbRegPfx("lat");  tPLng = fbRegPfx("lng");  tLoc = fbRegPfx("loc");
+        if (tBoot >= 0) notify_set_state(tBoot, FB_BUILD);
+        if (tInst >= 0) notify_set_state(tInst,
+              (gTokensOK ? 1 : 0)
+            | (gOrig_onClientEventLocation ? 2 : 0)
+            | (gOrig_updateLocation ? 4 : 0)
+            | (gOrig_startUpdating ? 8 : 0)
+            | (gOrig_managerLocation ? 16 : 0));
+
         gQ = dispatch_queue_create("com.fembabe.geo.app", DISPATCH_QUEUE_SERIAL);
         int token;
         notify_register_dispatch(K_UPD, &token, gQ, ^(int t){ (void)t; @autoreleasepool { fbRefresh(); } });
@@ -305,7 +356,7 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
         dispatch_source_set_event_handler(gSched, ^{ @autoreleasepool { fbSchedulerTick(); } });
         dispatch_resume(gSched);
 
-        os_log(gLog, "FemBabeGeoApp: installed in %{public}@ (ingest=%d upd=%d sched=1)",
-               proc, gOrig_onClientEventLocation != NULL, gOrig_updateLocation != NULL);
+        os_log(gLog, "FemBabeGeoApp: installed in %{public}@ bid=%{public}@ (ingest=%d upd=%d sched=1)",
+               proc, bid, gOrig_onClientEventLocation != NULL, gOrig_updateLocation != NULL);
     }
 }
