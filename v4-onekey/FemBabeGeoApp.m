@@ -42,6 +42,7 @@
 #define K_DFLAG   "com.fembabe.geoapp.flag"    // bit0 fbActive, bit1 argIsCLLocation, bit2 fakeBuilt, bit3 batchFired
 #define K_DARGCLS "com.fembabe.geoapp.argcls"  // first 8 bytes of arg1's class name (uint64)
 #define K_DPROC   "com.fembabe.geoapp.proc"    // first 8 bytes of this process name (uint64)
+#define K_DUPD    "com.fembabe.geoapp.updloc"  // count of -[CLUpdate location] hook calls (iOS18 modern path)
 #define FB_POLL 3.0
 #define FB_JITTER_DEFAULT_M 2.5
 
@@ -73,6 +74,9 @@ static void fbDiag(id arg, BOOL active, BOOL isCL, BOOL built, BOOL batch) {
 static void (*gOrig_onClientEventLocation)(id, SEL, id, BOOL, id);
 static void (*gOrig_onClientEventBatch)(id, SEL, id);
 static id   (*gOrig_managerLocation)(id, SEL);
+static id   (*gOrig_updateLocation)(id, SEL);   // -[CLUpdate location]
+static int tDUpd = -1;
+static _Atomic(unsigned) gUpdReads;
 
 static double fbNowSec(void) {
     static mach_timebase_info_data_t tb;
@@ -186,6 +190,18 @@ static void fb_onClientEventBatch(id self, SEL _cmd, id batch) {
     gOrig_onClientEventBatch(self, _cmd, batch);
 }
 
+// --- iOS 18 modern path: -[CLUpdate location] (CLLocationUpdate.liveUpdates reads this) ---
+static id fb_updateLocation(id self, SEL _cmd) {
+    id real = gOrig_updateLocation(self, _cmd);
+    unsigned n = atomic_fetch_add(&gUpdReads, 1);
+    if (tDUpd >= 0) notify_set_state(tDUpd, n + 1);
+    if (fbActive()) {
+        CLLocation *fake = fbFakeFrom([real isKindOfClass:[CLLocation class]] ? (CLLocation *)real : nil);
+        if (fake) return fake;
+    }
+    return real;
+}
+
 // --- Public getter: -[CLLocationManager location] ---
 static id fb_managerLocation(id self, SEL _cmd) {
     if (fbActive()) {
@@ -222,10 +238,16 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
         gProcName8 = fbName8([proc UTF8String]);
         notify_register_check(K_DPROC, &tDProc);
 
+        notify_register_check(K_DUPD, &tDUpd);
+
         Class clm = objc_getClass("CLLocationManager");
         fbSwizzle(clm, @selector(onClientEventLocation:forceMapMatching:type:), (IMP)fb_onClientEventLocation, &gOrig_onClientEventLocation);
         fbSwizzle(clm, @selector(onClientEventBatch:), (IMP)fb_onClientEventBatch, &gOrig_onClientEventBatch);
         fbSwizzle(clm, @selector(location), (IMP)fb_managerLocation, &gOrig_managerLocation);
+
+        // iOS 18 modern async-sequence path: CLLocationUpdate.liveUpdates reads -[CLUpdate location].
+        Class clupd = objc_getClass("CLUpdate");
+        if (clupd) fbSwizzle(clupd, @selector(location), (IMP)fb_updateLocation, &gOrig_updateLocation);
 
         gQ = dispatch_queue_create("com.fembabe.geo.app", DISPATCH_QUEUE_SERIAL);
         int token;
