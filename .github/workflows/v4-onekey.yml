@@ -77,6 +77,11 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeoApp.m -framework Foundation -framework CoreLocation -o FemBabeGeoApp.dylib
           ldid -S FemBabeGeoApp.dylib
           lipo -info FemBabeGeoApp.dylib
+      - name: Compile signed camera realism pass (grain/vignette/drift/rPPG; FemBabeRealism)
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeRealism.m -framework Foundation -framework CoreImage -framework CoreVideo -framework CoreGraphics -o FemBabeRealism.dylib
+          ldid -S FemBabeRealism.dylib
+          lipo -info FemBabeRealism.dylib
       - name: Compile entitled location-simulation feeder daemon (FemBabeGeoSim)
         run: |
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeoSim.m -framework Foundation -framework CoreLocation -o FemBabeGeoSim
@@ -96,4 +101,5 @@ jobs:
             FemBabeGeo.dylib
             FemBabeGeoBridge.dylib
             FemBabeGeoApp.dylib
+            FemBabeRealism.dylib
             FemBabeGeoSim
