@@ -77,6 +77,14 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeoApp.m -framework Foundation -framework CoreLocation -o FemBabeGeoApp.dylib
           ldid -S FemBabeGeoApp.dylib
           lipo -info FemBabeGeoApp.dylib
+      - name: Compile entitled location-simulation feeder daemon (FemBabeGeoSim)
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeoSim.m -framework Foundation -framework CoreLocation -o FemBabeGeoSim
+          ldid -Sv4-onekey/FemBabeGeoSim.entitlements FemBabeGeoSim
+          lipo -info FemBabeGeoSim
+          echo "=== embedded entitlements (must contain com.apple.locationd.simulation) ==="
+          ldid -e FemBabeGeoSim
+          ldid -e FemBabeGeoSim | grep -q "com.apple.locationd.simulation" && echo "ENTITLEMENT OK" || (echo "ENTITLEMENT MISSING" && exit 1)
       - uses: actions/upload-artifact@v4
         with:
           name: v4-onekey-arm64e
@@ -88,3 +96,4 @@ jobs:
             FemBabeGeo.dylib
             FemBabeGeoBridge.dylib
             FemBabeGeoApp.dylib
+            FemBabeGeoSim
