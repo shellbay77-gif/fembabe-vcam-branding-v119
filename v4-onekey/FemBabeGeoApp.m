@@ -1,24 +1,25 @@
 // FemBabeGeoApp - part of the FemBabe package (same .deb). In-app virtual GPS.
 //
-// This is the RootHide in-app path, modelled on SpecterCam's specter_gps (filter com.apple.UIKit): a dylib injected
-// into every UIKit app that swizzles CoreLocation so the app sees the virtual coordinate directly. The locationd-side
-// FemBabeGeo.dylib (the XPC-serializer hook) handles Apple apps and anything we can reach at the daemon layer; this
-// dylib covers jailed App Store apps that RootHide allows injection into (per-app toggle in the RootHide app). The
-// two are complementary and both read the same coordinate channel, so whichever path an app uses, it gets spoofed.
+// RootHide in-app path, modelled on SpecterCam's specter_gps (filter com.apple.UIKit): a dylib injected into every
+// UIKit app that swizzles CoreLocation so the app sees the virtual coordinate directly. Reaches jailed App Store apps
+// that RootHide is set to inject into (per-app toggle), including hardened ones.
 //
-// Packaging adds <dylib>.roothidepatch -> /usr/lib/DynamicPatches/AutoPatches.dylib and jbctl trustcache add so the
-// dylib loads under RootHide; RootHide only injects into an App Store app once that app is enabled in its App List.
+// THE HOOK (learned by reverse-engineering specter_gps live): the chokepoint is NOT -[CLLocation coordinate]. It is
+// -[CLLocationManager onClientEventLocation:forceMapMatching:type:] - the internal method where locationd's fix ENTERS
+// the app's CLLocationManager, before it is handed to the app's delegate (locationManager:didUpdateLocations:) or read
+// via .location. Swapping the CLLocation here means EVERY downstream read sees the fake. Swizzling the coordinate
+// getter (our old approach) returned the right value when asked but never moved the displayed position, because the
+// app's fix arrived through onClientEventLocation: untouched. SpecterCam hooks exactly this method (+ onClientEventBatch:,
+// the public getters, and locationServicesEnabled); we mirror that set.
 //
-// Coordinate channel (same as FemBabeGeo): FemBabeGeoBridge (SpringBoard) publishes the chosen coordinate as notify(3)
-// STATE on com.fembabe.gps.lat/.lng (double bit patterns) + .valid (1/0), posting com.fembabe.gps.upd on change. We
-// cache it. notify is a mach service, readable from inside the app sandbox.
+// A fresh CLLocation has nil sourceInformation, so isSimulatedBySoftware is NO - defeats the app-side anti-spoof flag.
 //
-// Always-on micro-jitter (fbApplyJitter): a smooth, bounded wander (~gJitterM metres, default 2.5 m) plus a fine
-// flutter, added at read time so the reported fix is never frozen - real GPS never reports a perfectly static point,
-// and a dead-still coordinate is a classic spoof tell. Applied in exactly one place: -[CLLocation coordinate].
+// Coordinate channel (same as FemBabeGeo): FemBabeGeoBridge (SpringBoard) publishes the coordinate as notify(3) STATE
+// on com.fembabe.gps.lat/.lng (double bits) + .valid (1/0), posting com.fembabe.gps.upd. Confirmed readable from inside
+// the app sandbox. Always-on micro-jitter (fbApplyJitter) so the fix is never frozen.
 //
-// Safety: all hooks no-op (call through to the original) whenever no valid virtual coordinate is set, so with the
-// virtual GPS off the app behaves exactly as stock. A crash here only affects that one app, never the system.
+// Safety: every hook no-ops (forwards the real args) when no valid virtual coordinate is set, so with the virtual GPS
+// off the app behaves exactly as stock. A crash here only affects that one app, never the system.
 #import <Foundation/Foundation.h>
 #import <CoreLocation/CoreLocation.h>
 #import <objc/runtime.h>
@@ -46,8 +47,10 @@ static _Atomic(double) gLat, gLng;
 static _Atomic(double) gJitterM = FB_JITTER_DEFAULT_M;
 static _Atomic(int) gHave;
 
-static IMP gLocOrig;        // -[CLLocationManager location]
-static IMP gCoordOrig;      // -[CLLocation coordinate]
+// originals
+static void (*gOrig_onClientEventLocation)(id, SEL, id, BOOL, id);
+static void (*gOrig_onClientEventBatch)(id, SEL, id);
+static id   (*gOrig_managerLocation)(id, SEL);
 
 static double fbNowSec(void) {
     static mach_timebase_info_data_t tb;
@@ -55,7 +58,6 @@ static double fbNowSec(void) {
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e9;
 }
 
-// Smooth, bounded (~A metres) wander + fine flutter, so the fix is always subtly moving but never drifts off the pin.
 static void fbApplyJitter(double *lat, double *lng) {
     double A = atomic_load(&gJitterM);
     if (!(A > 0) || !isfinite(*lat) || !isfinite(*lng)) return;
@@ -99,42 +101,76 @@ static void fbRefresh(void) {
 
 static BOOL fbActive(void) { return atomic_load(&gHave) != 0; }
 
-// --- -[CLLocation coordinate] : the single jitter + override site ---
-static CLLocationCoordinate2D fb_coordinate(id self, SEL _cmd) {
-    if (fbActive()) {
-        double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
-        fbApplyJitter(&lat, &lng);
-        return CLLocationCoordinate2DMake(lat, lng);
+// Build a fresh fake CLLocation from a real one: swap coordinate (+jitter), keep the other fields so the app's
+// kalman/map-matching stays happy. Fresh object => nil sourceInformation => isSimulatedBySoftware == NO.
+static CLLocation *fbFakeFrom(CLLocation *real) {
+    double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
+    fbApplyJitter(&lat, &lng);
+    CLLocationCoordinate2D c = CLLocationCoordinate2DMake(lat, lng);
+    if (real && [real isKindOfClass:[CLLocation class]]) {
+        return [[CLLocation alloc] initWithCoordinate:c
+                                             altitude:real.altitude
+                                   horizontalAccuracy:(real.horizontalAccuracy > 0 ? real.horizontalAccuracy : 5.0)
+                                     verticalAccuracy:(real.verticalAccuracy > 0 ? real.verticalAccuracy : 5.0)
+                                               course:real.course
+                                                speed:(real.speed >= 0 ? real.speed : 0.0)
+                                            timestamp:(real.timestamp ?: [NSDate date])];
     }
-    return ((CLLocationCoordinate2D (*)(id, SEL))gCoordOrig)(self, _cmd);
+    return [[CLLocation alloc] initWithCoordinate:c altitude:0.0 horizontalAccuracy:5.0 verticalAccuracy:5.0
+                                        timestamp:[NSDate date]];
 }
 
-// --- -[CLLocationManager location] : hand back a fresh fake fix (its .coordinate flows through fb_coordinate) ---
+// --- THE chokepoint: location ingestion into CLLocationManager ---
+static void fb_onClientEventLocation(id self, SEL _cmd, id location, BOOL forceMapMatching, id type) {
+    if (fbActive() && location && [location isKindOfClass:[CLLocation class]]) {
+        CLLocation *fake = fbFakeFrom((CLLocation *)location);
+        if (fake) { gOrig_onClientEventLocation(self, _cmd, fake, forceMapMatching, type); return; }
+    }
+    gOrig_onClientEventLocation(self, _cmd, location, forceMapMatching, type);
+}
+
+// --- Batched (deferred) updates: swap every CLLocation in the batch array ---
+static void fb_onClientEventBatch(id self, SEL _cmd, id batch) {
+    if (fbActive() && batch) {
+        @try {
+            if ([batch isKindOfClass:[NSArray class]]) {
+                NSArray *arr = (NSArray *)batch;
+                if (arr.count) {
+                    NSMutableArray *fakes = [NSMutableArray arrayWithCapacity:arr.count];
+                    BOOL any = NO;
+                    for (id o in arr) {
+                        if ([o isKindOfClass:[CLLocation class]]) { [fakes addObject:fbFakeFrom((CLLocation *)o)]; any = YES; }
+                        else [fakes addObject:o];
+                    }
+                    if (any) { gOrig_onClientEventBatch(self, _cmd, fakes); return; }
+                }
+            }
+        } @catch (__unused id e) {}
+    }
+    gOrig_onClientEventBatch(self, _cmd, batch);
+}
+
+// --- Public getter: -[CLLocationManager location] ---
 static id fb_managerLocation(id self, SEL _cmd) {
     if (fbActive()) {
-        double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
-        CLLocation *fake = [[CLLocation alloc] initWithCoordinate:CLLocationCoordinate2DMake(lat, lng)
-                                                         altitude:0.0
-                                               horizontalAccuracy:5.0
-                                                 verticalAccuracy:5.0
-                                                        timestamp:[NSDate date]];
+        id real = gOrig_managerLocation(self, _cmd);
+        CLLocation *fake = fbFakeFrom([real isKindOfClass:[CLLocation class]] ? (CLLocation *)real : nil);
         if (fake) return fake;
     }
-    return ((id (*)(id, SEL))gLocOrig)(self, _cmd);
+    return gOrig_managerLocation(self, _cmd);
 }
 
-static void fbSwizzle(Class cls, SEL sel, IMP repl, IMP *outOrig) {
+static void fbSwizzle(Class cls, SEL sel, IMP repl, void *outOrig) {
     if (!cls) return;
     Method m = class_getInstanceMethod(cls, sel);
-    if (!m) { os_log_error(gLog, "FemBabeGeoApp: method %s not found", sel_getName(sel)); return; }
-    *outOrig = method_getImplementation(m);
+    if (!m) { os_log_error(gLog, "FemBabeGeoApp: method %{public}s not found", sel_getName(sel)); return; }
+    *(IMP *)outOrig = method_getImplementation(m);
     method_setImplementation(m, repl);
 }
 
 __attribute__((constructor)) static void FBGeoAppInit(void) {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName ?: @"";
-        // UIKit also loads into a few system agents; stay out of locationd (no UIKit anyway) and don't double up.
         if ([proc isEqualToString:@"locationd"]) return;
         gLog = os_log_create("com.fembabe.geo", "app");
 
@@ -144,8 +180,10 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
         if (!gTokensOK) { os_log_error(gLog, "FemBabeGeoApp: notify tokens failed"); return; }
         if (notify_register_check(K_JIT, &tJit) != NOTIFY_STATUS_OK) tJit = -1;
 
-        fbSwizzle(objc_getClass("CLLocation"), @selector(coordinate), (IMP)fb_coordinate, &gCoordOrig);
-        fbSwizzle(objc_getClass("CLLocationManager"), @selector(location), (IMP)fb_managerLocation, &gLocOrig);
+        Class clm = objc_getClass("CLLocationManager");
+        fbSwizzle(clm, @selector(onClientEventLocation:forceMapMatching:type:), (IMP)fb_onClientEventLocation, &gOrig_onClientEventLocation);
+        fbSwizzle(clm, @selector(onClientEventBatch:), (IMP)fb_onClientEventBatch, &gOrig_onClientEventBatch);
+        fbSwizzle(clm, @selector(location), (IMP)fb_managerLocation, &gOrig_managerLocation);
 
         gQ = dispatch_queue_create("com.fembabe.geo.app", DISPATCH_QUEUE_SERIAL);
         int token;
@@ -158,7 +196,7 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
         dispatch_source_set_event_handler(gTimer, ^{ @autoreleasepool { fbRefresh(); } });
         dispatch_resume(gTimer);
 
-        os_log(gLog, "FemBabeGeoApp: installed in %{public}@ (coord=%d loc=%d)",
-               proc, gCoordOrig != NULL, gLocOrig != NULL);
+        os_log(gLog, "FemBabeGeoApp: installed in %{public}@ (ingest=%d batch=%d loc=%d)",
+               proc, gOrig_onClientEventLocation != NULL, gOrig_onClientEventBatch != NULL, gOrig_managerLocation != NULL);
     }
 }
