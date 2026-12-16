@@ -35,6 +35,13 @@
 #define K_VALID "com.fembabe.gps.valid"
 #define K_UPD   "com.fembabe.gps.upd"
 #define K_JIT   "com.fembabe.gps.jitm"   // optional override: jitter amplitude in metres (double bits); <=0 = off
+// Diagnostics (so we can see inside hardened apps that block Frida): published as notify state by whichever app is
+// actively receiving location. Read them from any attachable process (SpringBoard).
+#define K_DFIRE   "com.fembabe.geoapp.fires"   // count of onClientEventLocation: calls
+#define K_DSWAP   "com.fembabe.geoapp.swaps"   // count of successful coordinate swaps
+#define K_DFLAG   "com.fembabe.geoapp.flag"    // bit0 fbActive, bit1 argIsCLLocation, bit2 fakeBuilt, bit3 batchFired
+#define K_DARGCLS "com.fembabe.geoapp.argcls"  // first 8 bytes of arg1's class name (uint64)
+#define K_DPROC   "com.fembabe.geoapp.proc"    // first 8 bytes of this process name (uint64)
 #define FB_POLL 3.0
 #define FB_JITTER_DEFAULT_M 2.5
 
@@ -42,10 +49,25 @@ static os_log_t gLog;
 static dispatch_queue_t gQ;
 static dispatch_source_t gTimer;
 static int tLat, tLng, tValid, tJit = -1;
+static int tDFire = -1, tDSwap = -1, tDFlag = -1, tDArg = -1, tDProc = -1;
 static BOOL gTokensOK;
 static _Atomic(double) gLat, gLng;
 static _Atomic(double) gJitterM = FB_JITTER_DEFAULT_M;
 static _Atomic(int) gHave;
+static _Atomic(unsigned) gFires, gSwaps;
+static uint64_t gProcName8;
+
+static uint64_t fbName8(const char *s) { uint64_t v = 0; if (s) memcpy(&v, s, strnlen(s, 8)); return v; }
+static void fbDiag(id arg, BOOL active, BOOL isCL, BOOL built, BOOL batch) {
+    if (tDFire >= 0) { notify_set_state(tDFire, atomic_load(&gFires)); }
+    if (tDSwap >= 0) { notify_set_state(tDSwap, atomic_load(&gSwaps)); }
+    if (tDFlag >= 0) {
+        uint64_t f = (active?1:0) | (isCL?2:0) | (built?4:0) | (batch?8:0);
+        notify_set_state(tDFlag, f);
+    }
+    if (tDArg >= 0 && arg) { notify_set_state(tDArg, fbName8(object_getClassName(arg))); }
+    if (tDProc >= 0) { notify_set_state(tDProc, gProcName8); }   // which app is receiving location
+}
 
 // originals
 static void (*gOrig_onClientEventLocation)(id, SEL, id, BOOL, id);
@@ -122,15 +144,22 @@ static CLLocation *fbFakeFrom(CLLocation *real) {
 
 // --- THE chokepoint: location ingestion into CLLocationManager ---
 static void fb_onClientEventLocation(id self, SEL _cmd, id location, BOOL forceMapMatching, id type) {
-    if (fbActive() && location && [location isKindOfClass:[CLLocation class]]) {
+    atomic_fetch_add(&gFires, 1);
+    BOOL active = fbActive();
+    BOOL isCL = location && [location isKindOfClass:[CLLocation class]];
+    if (active && isCL) {
         CLLocation *fake = fbFakeFrom((CLLocation *)location);
-        if (fake) { gOrig_onClientEventLocation(self, _cmd, fake, forceMapMatching, type); return; }
+        fbDiag(location, active, isCL, fake != nil, NO);
+        if (fake) { atomic_fetch_add(&gSwaps, 1); gOrig_onClientEventLocation(self, _cmd, fake, forceMapMatching, type); return; }
+    } else {
+        fbDiag(location, active, isCL, NO, NO);
     }
     gOrig_onClientEventLocation(self, _cmd, location, forceMapMatching, type);
 }
 
 // --- Batched (deferred) updates: swap every CLLocation in the batch array ---
 static void fb_onClientEventBatch(id self, SEL _cmd, id batch) {
+    if (tDFlag >= 0) { uint64_t f = 8; notify_set_state(tDFlag, f); }
     if (fbActive() && batch) {
         @try {
             if ([batch isKindOfClass:[NSArray class]]) {
@@ -179,6 +208,12 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
                     (notify_register_check(K_VALID, &tValid) == NOTIFY_STATUS_OK);
         if (!gTokensOK) { os_log_error(gLog, "FemBabeGeoApp: notify tokens failed"); return; }
         if (notify_register_check(K_JIT, &tJit) != NOTIFY_STATUS_OK) tJit = -1;
+        notify_register_check(K_DFIRE, &tDFire);
+        notify_register_check(K_DSWAP, &tDSwap);
+        notify_register_check(K_DFLAG, &tDFlag);
+        notify_register_check(K_DARGCLS, &tDArg);
+        gProcName8 = fbName8([proc UTF8String]);
+        notify_register_check(K_DPROC, &tDProc);
 
         Class clm = objc_getClass("CLLocationManager");
         fbSwizzle(clm, @selector(onClientEventLocation:forceMapMatching:type:), (IMP)fb_onClientEventLocation, &gOrig_onClientEventLocation);
