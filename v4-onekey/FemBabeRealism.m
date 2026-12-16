@@ -153,7 +153,7 @@ static void fbPostProcess(CVPixelBufferRef buf) {
 // -[CIContext render:toCVPixelBuffer:bounds:colorSpace:]  (bounds = CGRect HFA in d0-d3, cs = x4)
 static void fb_render(id self, SEL _cmd, id image, id dstBuf, CGRect bounds, id cs) {
     ((void (*)(id, SEL, id, id, CGRect, id))gOrigRender)(self, _cmd, image, dstBuf, bounds, cs);
-    if (dstBuf && !fbOff(tOff)) fbPostProcess((CVPixelBufferRef)dstBuf);
+    if (dstBuf && !fbOff(tOff)) fbPostProcess((__bridge CVPixelBufferRef)dstBuf);
 }
 
 __attribute__((constructor)) static void FBRealismInit(void) {
