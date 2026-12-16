@@ -72,6 +72,11 @@ jobs:
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeoBridge.m -framework Foundation -o FemBabeGeoBridge.dylib
           ldid -S FemBabeGeoBridge.dylib
           lipo -info FemBabeGeoBridge.dylib
+      - name: Compile signed in-app virtual GPS (RootHide in-app path; CLLocationManager/CLLocation swizzle + jitter)
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeGeoApp.m -framework Foundation -framework CoreLocation -o FemBabeGeoApp.dylib
+          ldid -S FemBabeGeoApp.dylib
+          lipo -info FemBabeGeoApp.dylib
       - uses: actions/upload-artifact@v4
         with:
           name: v4-onekey-arm64e
@@ -82,3 +87,4 @@ jobs:
             FemBabeDaemonFPS.dylib
             FemBabeGeo.dylib
             FemBabeGeoBridge.dylib
+            FemBabeGeoApp.dylib

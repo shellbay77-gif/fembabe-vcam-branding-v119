@@ -29,25 +29,49 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <mach/mach_time.h>
 
 #define K_LAT    "com.fembabe.gps.lat"
 #define K_LNG    "com.fembabe.gps.lng"
 #define K_VALID  "com.fembabe.gps.valid"
 #define K_UPD    "com.fembabe.gps.upd"
+#define K_JIT    "com.fembabe.gps.jitm"   // optional override: jitter amplitude in metres (double bits); <=0 = off
 #define K_CANARY "com.fembabe.geo.canary"
 #define K_STATUS "com.fembabe.geo.status"
 #define COORD_OFF 0x64            // coordinate offset in CLClientGetLocation's out struct (pull hook)
 #define FB_POLL_SECONDS 3.0
 #define CANARY_GUARD 3
+#define FB_JITTER_DEFAULT_M 2.5
 
 static os_log_t gLog;
 static dispatch_queue_t gQueue;
 static dispatch_source_t gTimer;
-static int tLat, tLng, tValid, tCanary, tStatus = -1;
+static int tLat, tLng, tValid, tCanary, tStatus = -1, tJit = -1;
 static BOOL gTokensOK, gDormant, gEncodeHooked, gPullHooked;
 static _Atomic(double) gLat, gLng;
+static _Atomic(double) gJitterM = FB_JITTER_DEFAULT_M;
 static _Atomic(int) gHave;
 static _Atomic(unsigned) gEncWrites, gPullWrites;
+
+// Always-on micro-jitter: smooth, bounded (~A metres) wander + fine flutter, added at delivery so the fix is never
+// frozen (a dead-still coordinate is a classic spoof tell). Shared shape with FemBabeGeoApp's fbApplyJitter.
+static double fbNowSec(void) {
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) mach_timebase_info(&tb);
+    return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e9;
+}
+static void fbApplyJitter(double *lat, double *lng) {
+    double A = atomic_load(&gJitterM);
+    if (!(A > 0) || !isfinite(*lat) || !isfinite(*lng)) return;
+    double t = fbNowSec();
+    double mPerDegLat = 111320.0;
+    double mPerDegLng = 111320.0 * cos(*lat * M_PI / 180.0);
+    if (fabs(mPerDegLng) < 1.0) mPerDegLng = (mPerDegLng < 0 ? -1.0 : 1.0);
+    double dN = A * (0.6 * sin(t * 0.17) + 0.4 * sin(t * 0.047 + 1.3)) + A * 0.02 * sin(t * 6.3);
+    double dE = A * (0.6 * cos(t * 0.19 + 0.7) + 0.4 * cos(t * 0.053)) + A * 0.02 * cos(t * 5.7 + 0.4);
+    *lat += dN / mPerDegLat;
+    *lng += dE / mPerDegLng;
+}
 
 typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
 typedef int (*CLClientGetLocation_t)(void *client, void *a1, void *out);
@@ -92,6 +116,13 @@ static void fbRefresh(void) {
     double lat = 0, lng = 0;
     if (fbReadCoord(&lat, &lng)) { atomic_store(&gLat, lat); atomic_store(&gLng, lng); atomic_store(&gHave, 1); }
     else atomic_store(&gHave, 0);
+    if (tJit >= 0) {
+        uint64_t jb = 0; double jm = 0;
+        if (notify_get_state(tJit, &jb) == NOTIFY_STATUS_OK) {
+            memcpy(&jm, &jb, 8);
+            if (isfinite(jm) && jm >= 0.0 && jm <= 1000.0 && jb != 0) atomic_store(&gJitterM, jm);
+        }
+    }
     fbStatus();
 }
 
@@ -120,6 +151,7 @@ static void fb_encodeWithCoder(id self, SEL _cmd, id coder) {
         CLLocationCoordinate2D rc = real.coordinate;
         if (CLLocationCoordinate2DIsValid(rc)) {
             double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
+            fbApplyJitter(&lat, &lng);
             CLLocationCoordinate2D c = CLLocationCoordinate2DMake(lat, lng);
             CLLocation *fake = [[CLLocation alloc] initWithCoordinate:c
                                                              altitude:real.altitude
@@ -144,6 +176,7 @@ static int fb_CLClientGetLocation(void *client, void *a1, void *out) {
     int r = orig_CLClientGetLocation(client, a1, out);
     if (r == 1 && out && !gDormant && atomic_load(&gHave)) {
         double lat = atomic_load(&gLat), lng = atomic_load(&gLng);
+        fbApplyJitter(&lat, &lng);
         unsigned n = atomic_fetch_add(&gPullWrites, 1);
         BOOL guard = (n < CANARY_GUARD);
         if (guard) fbCanaryArm();
@@ -170,6 +203,7 @@ __attribute__((constructor)) static void FBGeoInit(void) {
         gTokensOK = (notify_register_check(K_LAT, &tLat) == NOTIFY_STATUS_OK) &&
                     (notify_register_check(K_LNG, &tLng) == NOTIFY_STATUS_OK) &&
                     (notify_register_check(K_VALID, &tValid) == NOTIFY_STATUS_OK);
+        if (notify_register_check(K_JIT, &tJit) != NOTIFY_STATUS_OK) tJit = -1;
 
         // Push hook: swizzle -[CLLocation encodeWithCoder:] (the XPC serializer).
         Class clLoc = objc_getClass("CLLocation");
