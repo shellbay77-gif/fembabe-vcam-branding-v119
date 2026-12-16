@@ -32,6 +32,8 @@
 #include <string.h>
 #include <stdatomic.h>
 #include <mach/mach_time.h>
+#include <unistd.h>
+#include <time.h>
 
 #define K_LAT   "com.fembabe.gps.lat"
 #define K_LNG   "com.fembabe.gps.lng"
@@ -73,11 +75,12 @@ static uint64_t gProcName8;
 
 // per-bundle diagnostic tokens
 static char gKeyPfx[160];
-static int tBoot = -1, tInst = -1, tHb = -1, tPLat = -1, tPLng = -1, tLoc = -1;
+static int tBoot = -1, tInst = -1, tHb = -1, tPLat = -1, tPLng = -1, tLoc = -1, tPid = -1;
 static int fbRegPfx(const char *suffix) {
     char k[200]; snprintf(k, sizeof k, "%s%s", gKeyPfx, suffix);
     int t = -1; return (notify_register_check(k, &t) == NOTIFY_STATUS_OK) ? t : -1;
 }
+static void fbPublishProc(void);   // forward decl (fbRefresh calls it)
 
 static NSHashTable *gManagers;          // weakly-held CLLocationManagers that have startUpdatingLocation/requestLocation
 static SEL gSelOnClientEvent;
@@ -135,10 +138,12 @@ static BOOL fbActive(void) { return atomic_load(&gHave) != 0; }
 // Publish this process's own diagnostic state under its bundle-id key prefix.
 static void fbPublishProc(void) {
     if (tLoc >= 0) {
+        NSUInteger tracked = 0;
+        if (gManagers) { @synchronized (gManagers) { tracked = gManagers.count; } }
         uint64_t v = (uint64_t)(atomic_load(&gFires) & 0xffff)
                    | ((uint64_t)(atomic_load(&gSwaps) & 0xffff) << 16)
                    | ((uint64_t)(atomic_load(&gPushes) & 0xffff) << 32)
-                   | ((uint64_t)((gManagers ? gManagers.count : 0) & 0xff) << 48)
+                   | ((uint64_t)(tracked & 0xff) << 48)
                    | ((uint64_t)(atomic_load(&gUpdReads) & 0x7f) << 56)
                    | ((uint64_t)(fbActive() ? 1 : 0) << 63);
         notify_set_state(tLoc, v);
@@ -288,10 +293,19 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
         if ([proc isEqualToString:@"locationd"]) return;
         gLog = os_log_create("com.fembabe.geo", "app");
 
+        // PER-BUNDLE BOOT RECORD FIRST - published before anything can early-return, so "no boot record" means the
+        // dylib did not execute in this bundle (not merely that coordinate-token registration failed).
+        NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: proc;
+        snprintf(gKeyPfx, sizeof gKeyPfx, "com.fembabe.ga.%s.", [bid UTF8String]);
+        tBoot = fbRegPfx("boot"); tInst = fbRegPfx("inst"); tHb = fbRegPfx("hb"); tPid = fbRegPfx("pid");
+        tPLat = fbRegPfx("lat");  tPLng = fbRegPfx("lng");  tLoc = fbRegPfx("loc");
+        if (tBoot >= 0) notify_set_state(tBoot, FB_BUILD);
+        if (tPid >= 0)  notify_set_state(tPid, ((uint64_t)getpid() << 32) | ((uint64_t)time(NULL) & 0xffffffff));
+
         gTokensOK = (notify_register_check(K_LAT, &tLat) == NOTIFY_STATUS_OK) &&
                     (notify_register_check(K_LNG, &tLng) == NOTIFY_STATUS_OK) &&
                     (notify_register_check(K_VALID, &tValid) == NOTIFY_STATUS_OK);
-        if (!gTokensOK) { os_log_error(gLog, "FemBabeGeoApp: notify tokens failed"); return; }
+        if (!gTokensOK) { if (tInst >= 0) notify_set_state(tInst, 0); os_log_error(gLog, "FemBabeGeoApp: notify tokens failed in %{public}@", bid); return; }
         if (notify_register_check(K_JIT, &tJit) != NOTIFY_STATUS_OK) tJit = -1;
         notify_register_check(K_DFIRE, &tDFire);  notify_register_check(K_DSWAP, &tDSwap);
         notify_register_check(K_DFLAG, &tDFlag);  notify_register_check(K_DARGCLS, &tDArg);
@@ -325,18 +339,17 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
             fbSwizzle(clvisit, @selector(horizontalAccuracy), (IMP)fb_visitHAcc, &gOrig_visitHAcc);
         }
 
-        // per-bundle diagnostics: boot record + install bitmask (set up before the timers so the heartbeat can publish).
-        NSString *bid = [[NSBundle mainBundle] bundleIdentifier] ?: proc;
-        snprintf(gKeyPfx, sizeof gKeyPfx, "com.fembabe.ga.%s.", [bid UTF8String]);
-        tBoot = fbRegPfx("boot"); tInst = fbRegPfx("inst"); tHb = fbRegPfx("hb");
-        tPLat = fbRegPfx("lat");  tPLng = fbRegPfx("lng");  tLoc = fbRegPfx("loc");
-        if (tBoot >= 0) notify_set_state(tBoot, FB_BUILD);
+        // install bitmask: b0 tokensOK, b1 onClientEvent found, b2 CLUpdate found, b3 start found, b4 getter found,
+        //                  b5 onClientEvent IMP is CURRENTLY ours (proves the hook is still installed, not overwritten)
+        BOOL ownNow = NO;
+        if (clm) { Method m = class_getInstanceMethod(clm, gSelOnClientEvent); if (m) ownNow = (method_getImplementation(m) == (IMP)fb_onClientEventLocation); }
         if (tInst >= 0) notify_set_state(tInst,
               (gTokensOK ? 1 : 0)
             | (gOrig_onClientEventLocation ? 2 : 0)
             | (gOrig_updateLocation ? 4 : 0)
             | (gOrig_startUpdating ? 8 : 0)
-            | (gOrig_managerLocation ? 16 : 0));
+            | (gOrig_managerLocation ? 16 : 0)
+            | (ownNow ? 32 : 0));
 
         gQ = dispatch_queue_create("com.fembabe.geo.app", DISPATCH_QUEUE_SERIAL);
         int token;
