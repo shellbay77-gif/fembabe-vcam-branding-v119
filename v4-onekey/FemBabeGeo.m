@@ -29,6 +29,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <mach/mach_time.h>
 
 #define K_LAT    "com.fembabe.gps.lat"
@@ -38,7 +39,14 @@
 #define K_JIT    "com.fembabe.gps.jitm"   // optional override: jitter amplitude in metres (double bits); <=0 = off
 #define K_CANARY "com.fembabe.geo.canary"
 #define K_STATUS "com.fembabe.geo.status"
-#define COORD_OFF 0x64            // coordinate offset in CLClientGetLocation's out struct (pull hook)
+#define K_BUILD  "com.fembabe.geo.build"    // build that last ran; a NEW build clears a tripped canary for one retry
+#define FB_BUILD 147
+#define K_DORMANT "com.fembabe.geo.dormant"  // Stage 2 diag: 1 = canary tripped, hooks skipped
+#define K_SEEN    "com.fembabe.geo.seen"     // Stage 2 diag: bplist00 location messages inspected
+#define K_FLIPPED "com.fembabe.geo.flipped"  // Stage 2 diag: fromSimulationController 1->0 flips performed
+#define COORD_OFF 0x64            // coordinate offset in CLClientLocation struct (pull hook + sanitizer validation)
+#define SIMFLAG_OFF 152           // fromSimulationController offset in the 156-byte CLClientLocation Locations NSData
+#define CLLOC_NSDATA_LEN 156      // size of the serialized CLClientLocation inside the bplist "Locations" NSData
 #define FB_POLL_SECONDS 3.0
 #define CANARY_GUARD 3
 #define FB_JITTER_DEFAULT_M 2.5
@@ -77,6 +85,110 @@ typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
 typedef int (*CLClientGetLocation_t)(void *client, void *a1, void *out);
 static CLClientGetLocation_t orig_CLClientGetLocation;
 static IMP gEncodeOrig;
+
+static void fbCanaryArm(void);     // defined below
+static void fbCanaryDisarm(void);  // defined below
+
+// --- Stage 2: locationd XPC bplist sanitizer (clears isSimulatedBySoftware for RootHide-blacklisted apps) ---
+// iOS18 locationd delivers to uninjected apps by packing CLClientLocation into a bplist00 NSKeyedArchiver dict under
+// XPC key kCLConnectionMessageInfoKey = {"Locations": <156-byte NSData>, "LocationCount": N}. FemBabeGeoSim feeds the
+// fake COORDINATE via CLSimulationManager, but locationd stamps fromSimulationController=1 in that NSData, so blacklisted
+// apps (DoorDash dispatch) drop the fix. We only need to flip that one byte 1->0. We NEVER change the coordinate (the
+// simulation already set it), the blob length, or any other XPC traffic.
+typedef void *(*xpc_data_create_t)(const void *, size_t);
+typedef void  (*xpc_dict_set_data_t)(void *, const char *, const void *, size_t);
+static xpc_data_create_t   orig_xpc_data_create;
+static xpc_dict_set_data_t orig_xpc_dict_set_data;
+static BOOL gXpcHooked;
+static _Atomic(unsigned) gSeen, gFlipped;
+static int tDormant = -1, tSeen = -1, tFlipped = -1;
+static __thread int gInHook;
+
+// Strictly validate a candidate blob and flip fromSimulationController (1->0) in every embedded 156-byte
+// CLClientLocation. Returns the number of flips. Only ever writes a single 1->0 byte; never changes length.
+static unsigned fbSanitizeBplist(uint8_t *buf, size_t len) {
+    if (len < 200 || len > 4096) return 0;
+    if (memcmp(buf, "bplist00", 8) != 0) return 0;
+    unsigned flips = 0;
+    // A 156-byte bplist data object is encoded as marker 0x4F (data, length follows) 0x10 (int, 1 byte) 0x9C (156).
+    for (size_t i = 0; i + 3 + CLLOC_NSDATA_LEN <= len; i++) {
+        if (buf[i] != 0x4F || buf[i+1] != 0x10 || buf[i+2] != (uint8_t)CLLOC_NSDATA_LEN) continue;
+        uint8_t *d = buf + i + 3;   // the 156-byte CLClientLocation Locations NSData
+        // Confirm it's really a CLClientLocation: coordinate doubles at +0x64/+0x6c must be a plausible lat/lng.
+        double lat, lng; memcpy(&lat, d + COORD_OFF, 8); memcpy(&lng, d + COORD_OFF + 8, 8);
+        if (!isfinite(lat) || !isfinite(lng)) continue;
+        if (lat < -90.0 || lat > 90.0 || lng < -180.0 || lng > 180.0) continue;
+        if (lat == 0.0 && lng == 0.0) continue;
+        // Flip fromSimulationController ONLY if it is strictly 1 (never touch 0 or unexpected values).
+        if (d[SIMFLAG_OFF] == 1) { d[SIMFLAG_OFF] = 0; flips++; }
+    }
+    return flips;
+}
+
+static void fbPublishSan(void) {
+    if (tDormant < 0) { if (notify_register_check(K_DORMANT, &tDormant) != NOTIFY_STATUS_OK) tDormant = -2; }
+    if (tSeen    < 0) { if (notify_register_check(K_SEEN, &tSeen) != NOTIFY_STATUS_OK) tSeen = -2; }
+    if (tFlipped < 0) { if (notify_register_check(K_FLIPPED, &tFlipped) != NOTIFY_STATUS_OK) tFlipped = -2; }
+    if (tDormant >= 0) notify_set_state(tDormant, gDormant ? 1 : 0);
+    if (tSeen    >= 0) notify_set_state(tSeen, atomic_load(&gSeen));
+    if (tFlipped >= 0) notify_set_state(tFlipped, atomic_load(&gFlipped));
+}
+
+// Sanitize a copy (never the caller's buffer) and return via the original. Shared by both XPC entrypoints.
+static void *fbSanitizeThenCreate(const void *bytes, size_t length) {
+    atomic_fetch_add(&gSeen, 1);
+    void *copy = malloc(length);
+    if (!copy) return orig_xpc_data_create(bytes, length);
+    memcpy(copy, bytes, length);
+    unsigned f = fbSanitizeBplist((uint8_t *)copy, length);
+    void *r;
+    if (f) {
+        unsigned n = atomic_fetch_add(&gFlipped, f);
+        BOOL guard = (n < CANARY_GUARD);
+        if (guard) fbCanaryArm();
+        r = orig_xpc_data_create(copy, length);
+        if (guard) { fbCanaryDisarm(); if (n == 0) { os_log(gLog, "FemBabeGeo: sanitized bplist (flipped %u sim-flags)", f); fbPublishSan(); } }
+    } else {
+        r = orig_xpc_data_create(bytes, length);   // nothing to change: use the original bytes unmodified
+    }
+    free(copy);
+    return r;
+}
+
+static void *fb_xpc_data_create(const void *bytes, size_t length) {
+    if (!gInHook && !gDormant && atomic_load(&gHave) && bytes && length >= 200 && length <= 4096 &&
+        memcmp(bytes, "bplist00", 8) == 0) {
+        gInHook = 1;
+        void *r = fbSanitizeThenCreate(bytes, length);
+        gInHook = 0;
+        return r;
+    }
+    return orig_xpc_data_create(bytes, length);
+}
+
+static void fb_xpc_dict_set_data(void *xdict, const char *key, const void *bytes, size_t length) {
+    if (!gInHook && !gDormant && atomic_load(&gHave) && bytes && length >= 200 && length <= 4096 &&
+        memcmp(bytes, "bplist00", 8) == 0) {
+        gInHook = 1;
+        atomic_fetch_add(&gSeen, 1);
+        void *copy = malloc(length);
+        if (copy) {
+            memcpy(copy, bytes, length);
+            unsigned f = fbSanitizeBplist((uint8_t *)copy, length);
+            if (f) {
+                unsigned n = atomic_fetch_add(&gFlipped, f);
+                BOOL guard = (n < CANARY_GUARD);
+                if (guard) fbCanaryArm();
+                orig_xpc_dict_set_data(xdict, key, copy, length);
+                if (guard) { fbCanaryDisarm(); if (n == 0) fbPublishSan(); }
+                free(copy); gInHook = 0; return;
+            }
+            free(copy);
+        }
+        gInHook = 0;
+    }
+    orig_xpc_dict_set_data(xdict, key, bytes, length);
+}
 
 static void fbCanaryArm(void)    { if (tCanary) notify_set_state(tCanary, 1); }
 static void fbCanaryDisarm(void) { if (tCanary) notify_set_state(tCanary, 0); }
@@ -124,6 +236,7 @@ static void fbRefresh(void) {
         }
     }
     fbStatus();
+    fbPublishSan();
 }
 
 // Diagnostic: record who calls encodeWithCoder (first 4 distinct call sites) so we can tell offline whether these
@@ -193,12 +306,24 @@ __attribute__((constructor)) static void FBGeoInit(void) {
         gLog = os_log_create("com.fembabe.geo", "gps");
 
         if (notify_register_check(K_CANARY, &tCanary) != NOTIFY_STATUS_OK) tCanary = 0;
+        // Build-aware canary: if it is armed but this is a NEWER build than the one that tripped it, clear it and give
+        // the fixed build exactly one retry. If the same build tripped it, stay dormant (genuine crash loop).
+        int tBuild = -1; uint64_t storedBuild = 0;
+        if (notify_register_check(K_BUILD, &tBuild) == NOTIFY_STATUS_OK) notify_get_state(tBuild, &storedBuild);
         if (fbCanaryArmed()) {
-            gDormant = YES;
-            os_log_error(gLog, "FemBabeGeo: crash canary armed — permanently dormant until K_CANARY cleared");
-            fbStatus();
-            return;
+            if ((unsigned)storedBuild != FB_BUILD) {
+                fbCanaryDisarm();
+                os_log(gLog, "FemBabeGeo: canary armed under build %llu, this is build %u — clearing for one retry",
+                       (unsigned long long)storedBuild, FB_BUILD);
+            } else {
+                gDormant = YES;
+                os_log_error(gLog, "FemBabeGeo: crash canary armed (same build %u) — permanently dormant", FB_BUILD);
+                fbStatus();
+                fbPublishSan();
+                return;
+            }
         }
+        if (tBuild >= 0) notify_set_state(tBuild, FB_BUILD);
 
         gTokensOK = (notify_register_check(K_LAT, &tLat) == NOTIFY_STATUS_OK) &&
                     (notify_register_check(K_LNG, &tLng) == NOTIFY_STATUS_OK) &&
@@ -228,7 +353,23 @@ __attribute__((constructor)) static void FBGeoInit(void) {
             gPullHooked = (orig_CLClientGetLocation != NULL);
         }
 
-        os_log(gLog, "FemBabeGeo: v4 installed (encode=%d pull=%d)", gEncodeHooked, gPullHooked);
+        // Stage 2: XPC bplist sanitizer - flip fromSimulationController 1->0 for RootHide-blacklisted apps.
+        void *xdc = dlsym(RTLD_DEFAULT, "xpc_data_create");
+        void *xsd = dlsym(RTLD_DEFAULT, "xpc_dictionary_set_data");
+        if (MSHookFunction && xdc) {
+            fbCanaryArm();
+            MSHookFunction(xdc, (void *)fb_xpc_data_create, (void **)&orig_xpc_data_create);
+            fbCanaryDisarm();
+        }
+        if (MSHookFunction && xsd) {
+            fbCanaryArm();
+            MSHookFunction(xsd, (void *)fb_xpc_dict_set_data, (void **)&orig_xpc_dict_set_data);
+            fbCanaryDisarm();
+        }
+        gXpcHooked = (orig_xpc_data_create != NULL) || (orig_xpc_dict_set_data != NULL);
+        fbPublishSan();
+
+        os_log(gLog, "FemBabeGeo: v4 installed (encode=%d pull=%d xpc=%d)", gEncodeHooked, gPullHooked, gXpcHooked);
 
         gQueue = dispatch_queue_create("com.fembabe.geo", DISPATCH_QUEUE_SERIAL);
         int token;

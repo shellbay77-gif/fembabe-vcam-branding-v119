@@ -121,8 +121,12 @@ static void fbStopSim(void) {
 static void fbDriveSim(double lat, double lng) {
     if (!gSim) return;
     fbApplyJitter(&lat, &lng);
+    // Vary accuracy/altitude slightly so dispatch heuristics don't flag dead-static 5.0 / 0.0 values.
+    double t = (double)time(NULL) + (double)(mach_absolute_time() % 1000000000ull) / 1e9;
+    double hAcc = 6.0 + 3.0 * (0.5 + 0.5 * sin(t * 0.11));   // ~6-9 m
+    double alt  = 12.0 + 6.0 * sin(t * 0.07);                // ~6-18 m
     CLLocation *loc = [[CLLocation alloc] initWithCoordinate:CLLocationCoordinate2DMake(lat, lng)
-                                                    altitude:0.0 horizontalAccuracy:5.0 verticalAccuracy:5.0
+                                                    altitude:alt horizontalAccuracy:hAcc verticalAccuracy:hAcc
                                                    timestamp:[NSDate date]];
     if (!loc) return;
     @try {
@@ -146,12 +150,9 @@ static void fbTick(void) {
     fbStatus(have ? 1 : 0);
 }
 
-static void fbSignal(int sig) { (void)sig; fbStopSim(); _exit(0); }
-
 int main(void) {
     @autoreleasepool {
         gLog = os_log_create("com.fembabe.geosim", "sim");
-        signal(SIGTERM, fbSignal); signal(SIGINT, fbSignal);
         gSelFlush = NSSelectorFromString(@"flush");
 
         notify_register_check(K_LAT, &tLat); notify_register_check(K_LNG, &tLng);
@@ -176,6 +177,16 @@ int main(void) {
         }
 
         gQ = dispatch_queue_create("com.fembabe.geosim", DISPATCH_QUEUE_SERIAL);
+
+        // Clean teardown via dispatch signal sources (not a raw POSIX handler, which must not call ObjC/CLSimulation).
+        signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN);
+        dispatch_source_t sigt = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, gQ);
+        dispatch_source_set_event_handler(sigt, ^{ @autoreleasepool { fbStopSim(); } _exit(0); });
+        dispatch_resume(sigt);
+        dispatch_source_t sigi = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, gQ);
+        dispatch_source_set_event_handler(sigi, ^{ @autoreleasepool { fbStopSim(); } _exit(0); });
+        dispatch_resume(sigi);
+
         int token;
         notify_register_dispatch(K_UPD, &token, gQ, ^(int t){ (void)t; @autoreleasepool { fbTick(); } });
 
