@@ -39,7 +39,7 @@
 #define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
-#define GRAIN_AMP     3          // +/- luma levels of sensor noise (GPU random-generator)
+#define GRAIN_AMP     1.0        // +/- luma levels of sensor noise (GPU; softened by blur below)
 #define VIGNETTE_STR  0.12       // subtle, front-camera-like edge falloff (0 = none)
 #define DRIFT_AMP     0.015      // +/- 1.5% exposure wander
 #define DRIFT_W       0.33       // rad/s (~19 s period)
@@ -120,6 +120,10 @@ static id fbApplyFilters(id imageIn) {
         if (noise) {
             noise = [noise imageByApplyingTransform:CGAffineTransformMakeTranslation((CGFloat)((f * 37) % 512),
                                                                                      (CGFloat)((f * 53) % 512))];
+            CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];   // low-freq, film-like, not harsh per-pixel noise
+            if (blur) { [blur setValue:noise forKey:kCIInputImageKey];
+                        [blur setValue:@(0.9) forKey:kCIInputRadiusKey];
+                        if (blur.outputImage) noise = blur.outputImage; }
             CIFilter *cm = [CIFilter filterWithName:@"CIColorMatrix"];
             if (cm) {
                 CGFloat s = (GRAIN_AMP / 255.0) * (2.0 / 3.0); CGFloat b = GRAIN_AMP / 255.0;
