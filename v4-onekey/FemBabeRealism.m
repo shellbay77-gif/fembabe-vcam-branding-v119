@@ -39,8 +39,6 @@
 #define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
-#define GRAIN_AMP     1.0        // +/- luma levels of sensor noise (GPU; softened by blur below)
-#define VIGNETTE_STR  0.12       // subtle, front-camera-like edge falloff (0 = none)
 #define DRIFT_AMP     0.015      // +/- 1.5% exposure wander
 #define DRIFT_W       0.33       // rad/s (~19 s period)
 #define RPPG_AMP      0.005      // 0.5% luma pulse (invisible, rPPG-detectable)
@@ -50,7 +48,6 @@
 static os_log_t gLog;
 static int tOff = -1, tNoRppg = -1;
 static IMP gOrigRender;
-static _Atomic(unsigned) gFrames;
 
 static float   gPulse[PULSE_N];
 
@@ -105,43 +102,8 @@ static id fbApplyFilters(id imageIn) {
                   [ex setValue:@(log2(gain)) forKey:@"inputEV"];
                   if (ex.outputImage) img = ex.outputImage; }
 
-        // 2) lens vignette  (procedural on the GPU; no mask buffer)
-        CIFilter *vg = [CIFilter filterWithName:@"CIVignetteEffect"];
-        if (vg) { [vg setValue:img forKey:kCIInputImageKey];
-                  [vg setValue:[CIVector vectorWithX:CGRectGetMidX(ext) Y:CGRectGetMidY(ext)] forKey:kCIInputCenterKey];
-                  [vg setValue:@(hypot(ext.size.width, ext.size.height) * 0.5) forKey:kCIInputRadiusKey];
-                  [vg setValue:@(VIGNETTE_STR * 2.5) forKey:kCIInputIntensityKey];
-                  if (vg.outputImage) img = vg.outputImage; }
-
-        // 3) sensor grain  (scrolled, desaturated, zero-mean random noise added on the GPU)
-        unsigned f = atomic_fetch_add(&gFrames, 1);
-        CIFilter *rnd = [CIFilter filterWithName:@"CIRandomGenerator"];
-        CIImage *noise = rnd ? rnd.outputImage : nil;
-        if (noise) {
-            noise = [noise imageByApplyingTransform:CGAffineTransformMakeTranslation((CGFloat)((f * 37) % 512),
-                                                                                     (CGFloat)((f * 53) % 512))];
-            CIFilter *blur = [CIFilter filterWithName:@"CIGaussianBlur"];   // low-freq, film-like, not harsh per-pixel noise
-            if (blur) { [blur setValue:noise forKey:kCIInputImageKey];
-                        [blur setValue:@(0.9) forKey:kCIInputRadiusKey];
-                        if (blur.outputImage) noise = blur.outputImage; }
-            CIFilter *cm = [CIFilter filterWithName:@"CIColorMatrix"];
-            if (cm) {
-                CGFloat s = (GRAIN_AMP / 255.0) * (2.0 / 3.0); CGFloat b = GRAIN_AMP / 255.0;
-                [cm setValue:noise forKey:kCIInputImageKey];
-                [cm setValue:[CIVector vectorWithX:s Y:s Z:s W:0] forKey:@"inputRVector"];
-                [cm setValue:[CIVector vectorWithX:s Y:s Z:s W:0] forKey:@"inputGVector"];
-                [cm setValue:[CIVector vectorWithX:s Y:s Z:s W:0] forKey:@"inputBVector"];
-                [cm setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:0] forKey:@"inputAVector"];
-                [cm setValue:[CIVector vectorWithX:-b Y:-b Z:-b W:1] forKey:@"inputBiasVector"];
-                if (cm.outputImage) {
-                    CIImage *g = [cm.outputImage imageByCroppingToRect:ext];
-                    CIFilter *add = [CIFilter filterWithName:@"CIAdditionCompositing"];
-                    if (add) { [add setValue:g forKey:kCIInputImageKey];
-                               [add setValue:img forKey:kCIInputBackgroundImageKey];
-                               if (add.outputImage) img = [add.outputImage imageByCroppingToRect:ext]; }
-                }
-            }
-        }
+        // (grain + vignette removed - they were the GPU-heavy / over-noisy parts; the pulse+drift above is the
+        //  liveness-relevant effect and is effectively free: one global exposure filter per frame.)
         return img;
     } @catch (__unused id e) { return imageIn; }
 }
