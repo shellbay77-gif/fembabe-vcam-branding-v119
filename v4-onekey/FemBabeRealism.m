@@ -29,8 +29,10 @@
 #include <stdatomic.h>
 #include <mach/mach_time.h>
 
-// "off-switch" semantics: an unset notify key reads 0, so 0 = enabled (default ON), 1 = user disabled it.
-#define K_OFF    "com.fembabe.realism.off"
+// Default OFF so the camera/still path is untouched unless explicitly enabled (4.0.148 shipped it default-on and that
+// regressed shutter capture with black bars). Master: com.fembabe.realism.on must be 1 to run. rPPG sub-toggle:
+// com.fembabe.realism.norppg == 1 disables just the pulse while realism is on.
+#define K_ON     "com.fembabe.realism.on"
 #define K_NORPPG "com.fembabe.realism.norppg"
 
 // --- calibration (iPhone 11-ish) ---
@@ -44,7 +46,7 @@
 #define GRAIN_TILE    256        // noise tile size
 
 static os_log_t gLog;
-static int tOff = -1, tNoRppg = -1;
+static int tOn = -1, tNoRppg = -1;
 static IMP gOrigRender;
 static _Atomic(unsigned) gFrames;
 
@@ -58,12 +60,11 @@ static double fbNow(void) {
     if (tb.denom == 0) mach_timebase_info(&tb);
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e9;
 }
-// true when the user has explicitly turned this off (key == 1). Unset/0 => enabled (default ON).
-static BOOL fbOff(int tok) {
-    if (tok < 0) return NO;
+static uint64_t fbState(int tok) {
+    if (tok < 0) return 0;
     uint64_t v = 0;
-    if (notify_get_state(tok, &v) != NOTIFY_STATUS_OK) return NO;
-    return v != 0;
+    if (notify_get_state(tok, &v) != NOTIFY_STATUS_OK) return 0;
+    return v;
 }
 
 // A realistic single-cycle photoplethysmography waveform (systolic peak + dicrotic notch), zero-mean, range ~[-1,1].
@@ -111,6 +112,8 @@ static inline int clamp8(int x) { return x < 0 ? 0 : (x > 255 ? 255 : x); }
 
 static void fbPostProcess(CVPixelBufferRef buf) {
     if (!buf) return;
+    OSType fmt = CVPixelBufferGetPixelFormatType(buf);
+    if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return; // video frames only; never the still-capture buffer
     if (CVPixelBufferLockBaseAddress(buf, 0) != kCVReturnSuccess) return;
     @try {
         int w = (int)CVPixelBufferGetWidthOfPlane(buf, 0);
@@ -124,7 +127,7 @@ static void fbPostProcess(CVPixelBufferRef buf) {
         double t = fbNow();
         double drift = 1.0 + DRIFT_AMP * sin(t * DRIFT_W);
         double gain = drift;
-        if (!fbOff(tNoRppg)) {
+        if (fbState(tNoRppg) == 0) {
             double phase = fmod(t * (RPPG_BPM / 60.0), 1.0);
             int pi = (int)(phase * PULSE_N); if (pi < 0) pi = 0; if (pi >= PULSE_N) pi = PULSE_N - 1;
             gain *= (1.0 + RPPG_AMP * gPulse[pi]);
@@ -153,7 +156,7 @@ static void fbPostProcess(CVPixelBufferRef buf) {
 // -[CIContext render:toCVPixelBuffer:bounds:colorSpace:]  (bounds = CGRect HFA in d0-d3, cs = x4)
 static void fb_render(id self, SEL _cmd, id image, id dstBuf, CGRect bounds, id cs) {
     ((void (*)(id, SEL, id, id, CGRect, id))gOrigRender)(self, _cmd, image, dstBuf, bounds, cs);
-    if (dstBuf && !fbOff(tOff)) fbPostProcess((__bridge CVPixelBufferRef)dstBuf);
+    if (dstBuf && fbState(tOn) == 1) fbPostProcess((__bridge CVPixelBufferRef)dstBuf);
 }
 
 __attribute__((constructor)) static void FBRealismInit(void) {
@@ -163,7 +166,7 @@ __attribute__((constructor)) static void FBRealismInit(void) {
               [proc isEqualToString:@"mediaserverd"] || [proc isEqualToString:@"avconferenced"])) return;
         gLog = os_log_create("com.fembabe.realism", "cam");
 
-        notify_register_check(K_OFF, &tOff);
+        notify_register_check(K_ON, &tOn);
         notify_register_check(K_NORPPG, &tNoRppg);
         fbBuildPulse();
         fbBuildGrain();
