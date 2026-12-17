@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <mach/mach_time.h>
+#include <arm_neon.h>
 
 // Default OFF so the camera/still path is untouched unless explicitly enabled (4.0.148 shipped it default-on and that
 // regressed shutter capture with black bars). Default ON (features kept); the shutter is protected by only ever
@@ -38,7 +39,7 @@
 #define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
-#define GRAIN_AMP     4          // +/- luma levels of sensor noise (shadow-weighted at apply time -> subtler avg)
+#define GRAIN_AMP     3          // +/- luma levels of sensor noise (uniform; NEON path)
 #define VIGNETTE_STR  0.12       // subtle, front-camera-like edge falloff (0 = none)
 #define DRIFT_AMP     0.015      // +/- 1.5% exposure wander
 #define DRIFT_W       0.33       // rad/s (~19 s period)
@@ -52,9 +53,10 @@ static int tOff = -1, tNoRppg = -1;
 static IMP gOrigRender;
 static _Atomic(unsigned) gFrames;
 
-static int8_t  gGrain[GRAIN_TILE * GRAIN_TILE];
+#define GRAIN_PAD 16             // extra cols so a 16-wide NEON load never wraps the grain row
+static int8_t  gGrain[GRAIN_TILE * (GRAIN_TILE + GRAIN_PAD)];
 static float   gPulse[PULSE_N];
-static uint16_t *gVig = NULL;    // per-pixel vignette, fixed-point (x256), cached for one resolution
+static int8_t  *gVig = NULL;     // per-pixel vignette DELTA = (vig-1.0)*256, in [-31,0]; applied as y += (y*d)>>8
 static int gVigW = 0, gVigH = 0;
 
 static double fbNow(void) {
@@ -87,31 +89,33 @@ static void fbBuildPulse(void) {
 }
 static void fbBuildGrain(void) {
     unsigned seed = 0x9e3779b9u;
-    for (int i = 0; i < GRAIN_TILE * GRAIN_TILE; i++) {
-        seed = seed * 1664525u + 1013904223u;           // LCG
-        int n = (int)((seed >> 24) % (2 * GRAIN_AMP + 1)) - GRAIN_AMP;
-        gGrain[i] = (int8_t)n;
+    for (int r = 0; r < GRAIN_TILE; r++) {
+        int8_t *row = gGrain + r * (GRAIN_TILE + GRAIN_PAD);
+        for (int i = 0; i < GRAIN_TILE; i++) {
+            seed = seed * 1664525u + 1013904223u;       // LCG
+            row[i] = (int8_t)((int)((seed >> 24) % (2 * GRAIN_AMP + 1)) - GRAIN_AMP);
+        }
+        for (int i = 0; i < GRAIN_PAD; i++) row[GRAIN_TILE + i] = row[i];  // wrap pad: 16-wide loads never cross
     }
 }
 static void fbBuildVignette(int w, int h) {
     if (gVig && gVigW == w && gVigH == h) return;
-    uint16_t *v = malloc((size_t)w * h * sizeof(uint16_t));
+    int8_t *v = malloc((size_t)w * h);
     if (!v) return;
     double cx = w * 0.5, cy = h * 0.5, rmax2 = cx * cx + cy * cy;
     for (int y = 0; y < h; y++) {
         double dy = y - cy;
         for (int x = 0; x < w; x++) {
             double dx = x - cx, r2 = (dx * dx + dy * dy) / rmax2;   // 0 center .. 1 corner
-            double f = 1.0 - VIGNETTE_STR * r2;
-            int fx = (int)(f * 256.0 + 0.5); if (fx < 0) fx = 0; if (fx > 256) fx = 256;
-            v[y * w + x] = (uint16_t)fx;
+            int d = (int)(-VIGNETTE_STR * r2 * 256.0 - 0.5);        // delta = (f-1.0)*256, in [-31,0]
+            if (d < -127) d = -127; if (d > 0) d = 0;
+            v[y * w + x] = (int8_t)d;
         }
     }
     free(gVig); gVig = v; gVigW = w; gVigH = h;
 }
 
-static inline int clamp8(int x) { return x < 0 ? 0 : (x > 255 ? 255 : x); }
-
+// NEON hot path: all effects as signed deltas in int16 lanes (overflow-safe), 16 pixels/iteration, no branches.
 static void fbPostProcess(CVPixelBufferRef buf) {
     if (!buf) return;
     OSType fmt = CVPixelBufferGetPixelFormatType(buf);
@@ -128,30 +132,48 @@ static void fbPostProcess(CVPixelBufferRef buf) {
         if (!gVig) { CVPixelBufferUnlockBaseAddress(buf, 0); return; }
 
         double t = fbNow();
-        double drift = 1.0 + DRIFT_AMP * sin(t * DRIFT_W);
-        double gain = drift;
+        double gain = 1.0 + DRIFT_AMP * sin(t * DRIFT_W);          // exposure drift
         if (fbState(tNoRppg) == 0) {
             double phase = fmod(t * (RPPG_BPM / 60.0), 1.0);
             int pi = (int)(phase * PULSE_N); if (pi < 0) pi = 0; if (pi >= PULSE_N) pi = PULSE_N - 1;
-            gain *= (1.0 + RPPG_AMP * gPulse[pi]);
+            gain *= (1.0 + RPPG_AMP * gPulse[pi]);                 // + rPPG pulse
         }
-        int gain16 = (int)(gain * 256.0 + 0.5);
+        int16_t gainDelta = (int16_t)((gain - 1.0) * 256.0);       // small signed delta (~ +/-6); y += (y*d)>>8
+        int16x8_t vGain = vdupq_n_s16(gainDelta);
         unsigned f = atomic_fetch_add(&gFrames, 1);
         int gx = (int)(f * 13) & (GRAIN_TILE - 1);
         int gy = (int)(f * 7)  & (GRAIN_TILE - 1);
 
         for (int y = 0; y < h; y++) {
             uint8_t *row = Y + (size_t)y * bpr;
-            const uint16_t *vrow = gVig + (size_t)y * w;
-            const int8_t *grow = gGrain + ((y + gy) & (GRAIN_TILE - 1)) * GRAIN_TILE;
-            for (int x = 0; x < w; x++) {
+            const int8_t *vrow = gVig + (size_t)y * w;
+            const int8_t *grow = gGrain + ((y + gy) & (GRAIN_TILE - 1)) * (GRAIN_TILE + GRAIN_PAD);
+            int x = 0;
+            for (; x + 16 <= w; x += 16) {
+                uint8x16_t y8 = vld1q_u8(row + x);
+                int16x8_t ylo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8)));
+                int16x8_t yhi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8)));
+                // exposure drift + pulse (global delta)
+                ylo = vaddq_s16(ylo, vshrq_n_s16(vmulq_s16(ylo, vGain), 8));
+                yhi = vaddq_s16(yhi, vshrq_n_s16(vmulq_s16(yhi, vGain), 8));
+                // lens vignette (per-pixel delta)
+                int8x16_t vd = vld1q_s8(vrow + x);
+                int16x8_t vdlo = vmovl_s8(vget_low_s8(vd)), vdhi = vmovl_s8(vget_high_s8(vd));
+                ylo = vaddq_s16(ylo, vshrq_n_s16(vmulq_s16(ylo, vdlo), 8));
+                yhi = vaddq_s16(yhi, vshrq_n_s16(vmulq_s16(yhi, vdhi), 8));
+                // grain (per-pixel additive; padded row => no wrap)
+                int8x16_t g = vld1q_s8(grow + ((x + gx) & (GRAIN_TILE - 1)));
+                ylo = vaddq_s16(ylo, vmovl_s8(vget_low_s8(g)));
+                yhi = vaddq_s16(yhi, vmovl_s8(vget_high_s8(g)));
+                // saturating narrow back to u8 [0,255]
+                vst1q_u8(row + x, vcombine_u8(vqmovun_s16(ylo), vqmovun_s16(yhi)));
+            }
+            for (; x < w; x++) {   // scalar tail
                 int yv = row[x];
-                yv = (yv * gain16) >> 8;              // exposure drift + rPPG pulse (global)
-                yv = (yv * vrow[x]) >> 8;             // lens vignette (per-pixel static)
-                int yc = yv < 0 ? 0 : (yv > 255 ? 255 : yv);
-                // shadow-weighted grain: real sensors are noisier in the shadows, quieter in highlights.
-                yv += (grow[(x + gx) & (GRAIN_TILE - 1)] * (96 + ((255 - yc) >> 2))) >> 8;
-                row[x] = (uint8_t)clamp8(yv);
+                yv += (yv * gainDelta) >> 8;
+                yv += (yv * vrow[x]) >> 8;
+                yv += grow[(x + gx) & (GRAIN_TILE - 1)];
+                row[x] = (uint8_t)(yv < 0 ? 0 : (yv > 255 ? 255 : yv));
             }
         }
     } @catch (__unused id e) {}
