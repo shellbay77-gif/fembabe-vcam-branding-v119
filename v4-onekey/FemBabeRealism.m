@@ -28,36 +28,31 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <mach/mach_time.h>
-#include <arm_neon.h>
 
-// Default OFF so the camera/still path is untouched unless explicitly enabled (4.0.148 shipped it default-on and that
-// regressed shutter capture with black bars). Default ON (features kept); the shutter is protected by only ever
-// touching the 420 video frames below the still-capture resolution. Off-switch: com.fembabe.realism.off == 1 disables
-// everything; com.fembabe.realism.norppg == 1 disables just the pulse.
+// GPU path (4.0.153): effects are Core Image filters applied to the INPUT image of the render that already runs on
+// the GPU, so there is no CPU readback of the IOSurface (that readback was ~12ms/frame and caused thermal fps decay).
+// Default ON (features kept); the still-capture path is left untouched (images above the preview resolution are passed
+// through unfiltered, so the shutter has no black bars). Off-switch: com.fembabe.realism.off == 1 disables everything;
+// com.fembabe.realism.norppg == 1 disables just the pulse.
 #define K_OFF    "com.fembabe.realism.off"
 #define K_NORPPG "com.fembabe.realism.norppg"
 #define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
-#define GRAIN_AMP     3          // +/- luma levels of sensor noise (uniform; NEON path)
+#define GRAIN_AMP     3          // +/- luma levels of sensor noise (GPU random-generator)
 #define VIGNETTE_STR  0.12       // subtle, front-camera-like edge falloff (0 = none)
 #define DRIFT_AMP     0.015      // +/- 1.5% exposure wander
 #define DRIFT_W       0.33       // rad/s (~19 s period)
 #define RPPG_AMP      0.005      // 0.5% luma pulse (invisible, rPPG-detectable)
 #define RPPG_BPM      66.0       // resting heart rate
 #define PULSE_N       256        // pulse LUT resolution
-#define GRAIN_TILE    256        // noise tile size
 
 static os_log_t gLog;
 static int tOff = -1, tNoRppg = -1;
 static IMP gOrigRender;
 static _Atomic(unsigned) gFrames;
 
-#define GRAIN_PAD 16             // extra cols so a 16-wide NEON load never wraps the grain row
-static int8_t  gGrain[GRAIN_TILE * (GRAIN_TILE + GRAIN_PAD)];
 static float   gPulse[PULSE_N];
-static int8_t  *gVig = NULL;     // per-pixel vignette DELTA = (vig-1.0)*256, in [-31,0]; applied as y += (y*d)>>8
-static int gVigW = 0, gVigH = 0;
 
 static double fbNow(void) {
     static mach_timebase_info_data_t tb;
@@ -87,49 +82,14 @@ static void fbBuildPulse(void) {
     for (int i = 0; i < PULSE_N; i++) { raw[i] -= mean; if (fabs(raw[i]) > amax) amax = fabs(raw[i]); }
     for (int i = 0; i < PULSE_N; i++) gPulse[i] = (float)(amax > 0 ? raw[i] / amax : 0.0);
 }
-static void fbBuildGrain(void) {
-    unsigned seed = 0x9e3779b9u;
-    for (int r = 0; r < GRAIN_TILE; r++) {
-        int8_t *row = gGrain + r * (GRAIN_TILE + GRAIN_PAD);
-        for (int i = 0; i < GRAIN_TILE; i++) {
-            seed = seed * 1664525u + 1013904223u;       // LCG
-            row[i] = (int8_t)((int)((seed >> 24) % (2 * GRAIN_AMP + 1)) - GRAIN_AMP);
-        }
-        for (int i = 0; i < GRAIN_PAD; i++) row[GRAIN_TILE + i] = row[i];  // wrap pad: 16-wide loads never cross
-    }
-}
-static void fbBuildVignette(int w, int h) {
-    if (gVig && gVigW == w && gVigH == h) return;
-    int8_t *v = malloc((size_t)w * h);
-    if (!v) return;
-    double cx = w * 0.5, cy = h * 0.5, rmax2 = cx * cx + cy * cy;
-    for (int y = 0; y < h; y++) {
-        double dy = y - cy;
-        for (int x = 0; x < w; x++) {
-            double dx = x - cx, r2 = (dx * dx + dy * dy) / rmax2;   // 0 center .. 1 corner
-            int d = (int)(-VIGNETTE_STR * r2 * 256.0 - 0.5);        // delta = (f-1.0)*256, in [-31,0]
-            if (d < -127) d = -127; if (d > 0) d = 0;
-            v[y * w + x] = (int8_t)d;
-        }
-    }
-    free(gVig); gVig = v; gVigW = w; gVigH = h;
-}
-
-// NEON hot path: all effects as signed deltas in int16 lanes (overflow-safe), 16 pixels/iteration, no branches.
-static void fbPostProcess(CVPixelBufferRef buf) {
-    if (!buf) return;
-    OSType fmt = CVPixelBufferGetPixelFormatType(buf);
-    if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return; // video frames only; never the still-capture buffer
-    if ((uint64_t)CVPixelBufferGetWidth(buf) * CVPixelBufferGetHeight(buf) > MAX_PIXELS) return; // skip the full-res still (the black-bar path) + heavy buffers
-    if (CVPixelBufferLockBaseAddress(buf, 0) != kCVReturnSuccess) return;
+// Build the GPU filter chain on the INPUT CIImage. No CPU access to the pixel buffer at all.
+static id fbApplyFilters(id imageIn) {
     @try {
-        int w = (int)CVPixelBufferGetWidthOfPlane(buf, 0);
-        int h = (int)CVPixelBufferGetHeightOfPlane(buf, 0);
-        size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
-        uint8_t *Y = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(buf, 0);
-        if (!Y || w < 64 || h < 64) { CVPixelBufferUnlockBaseAddress(buf, 0); return; }
-        fbBuildVignette(w, h);
-        if (!gVig) { CVPixelBufferUnlockBaseAddress(buf, 0); return; }
+        CIImage *img = (CIImage *)imageIn;
+        if (!img) return imageIn;
+        CGRect ext = img.extent;
+        if (CGRectIsInfinite(ext) || CGRectIsEmpty(ext)) return imageIn;
+        if ((double)ext.size.width * ext.size.height > (double)MAX_PIXELS) return imageIn; // leave the still capture clean
 
         double t = fbNow();
         double gain = 1.0 + DRIFT_AMP * sin(t * DRIFT_W);          // exposure drift
@@ -138,52 +98,55 @@ static void fbPostProcess(CVPixelBufferRef buf) {
             int pi = (int)(phase * PULSE_N); if (pi < 0) pi = 0; if (pi >= PULSE_N) pi = PULSE_N - 1;
             gain *= (1.0 + RPPG_AMP * gPulse[pi]);                 // + rPPG pulse
         }
-        int16_t gainDelta = (int16_t)((gain - 1.0) * 256.0);       // small signed delta (~ +/-6); y += (y*d)>>8
-        int16x8_t vGain = vdupq_n_s16(gainDelta);
-        unsigned f = atomic_fetch_add(&gFrames, 1);
-        int gx = (int)(f * 13) & (GRAIN_TILE - 1);
-        int gy = (int)(f * 7)  & (GRAIN_TILE - 1);
 
-        for (int y = 0; y < h; y++) {
-            uint8_t *row = Y + (size_t)y * bpr;
-            const int8_t *vrow = gVig + (size_t)y * w;
-            const int8_t *grow = gGrain + ((y + gy) & (GRAIN_TILE - 1)) * (GRAIN_TILE + GRAIN_PAD);
-            int x = 0;
-            for (; x + 16 <= w; x += 16) {
-                uint8x16_t y8 = vld1q_u8(row + x);
-                int16x8_t ylo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(y8)));
-                int16x8_t yhi = vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(y8)));
-                // exposure drift + pulse (global delta)
-                ylo = vaddq_s16(ylo, vshrq_n_s16(vmulq_s16(ylo, vGain), 8));
-                yhi = vaddq_s16(yhi, vshrq_n_s16(vmulq_s16(yhi, vGain), 8));
-                // lens vignette (per-pixel delta)
-                int8x16_t vd = vld1q_s8(vrow + x);
-                int16x8_t vdlo = vmovl_s8(vget_low_s8(vd)), vdhi = vmovl_s8(vget_high_s8(vd));
-                ylo = vaddq_s16(ylo, vshrq_n_s16(vmulq_s16(ylo, vdlo), 8));
-                yhi = vaddq_s16(yhi, vshrq_n_s16(vmulq_s16(yhi, vdhi), 8));
-                // grain (per-pixel additive; padded row => no wrap)
-                int8x16_t g = vld1q_s8(grow + ((x + gx) & (GRAIN_TILE - 1)));
-                ylo = vaddq_s16(ylo, vmovl_s8(vget_low_s8(g)));
-                yhi = vaddq_s16(yhi, vmovl_s8(vget_high_s8(g)));
-                // saturating narrow back to u8 [0,255]
-                vst1q_u8(row + x, vcombine_u8(vqmovun_s16(ylo), vqmovun_s16(yhi)));
-            }
-            for (; x < w; x++) {   // scalar tail
-                int yv = row[x];
-                yv += (yv * gainDelta) >> 8;
-                yv += (yv * vrow[x]) >> 8;
-                yv += grow[(x + gx) & (GRAIN_TILE - 1)];
-                row[x] = (uint8_t)(yv < 0 ? 0 : (yv > 255 ? 255 : yv));
+        // 1) exposure drift + pulse  (multiplicative -> EV = log2(gain))
+        CIFilter *ex = [CIFilter filterWithName:@"CIExposureAdjust"];
+        if (ex) { [ex setValue:img forKey:kCIInputImageKey];
+                  [ex setValue:@(log2(gain)) forKey:@"inputEV"];
+                  if (ex.outputImage) img = ex.outputImage; }
+
+        // 2) lens vignette  (procedural on the GPU; no mask buffer)
+        CIFilter *vg = [CIFilter filterWithName:@"CIVignetteEffect"];
+        if (vg) { [vg setValue:img forKey:kCIInputImageKey];
+                  [vg setValue:[CIVector vectorWithX:CGRectGetMidX(ext) Y:CGRectGetMidY(ext)] forKey:kCIInputCenterKey];
+                  [vg setValue:@(hypot(ext.size.width, ext.size.height) * 0.5) forKey:kCIInputRadiusKey];
+                  [vg setValue:@(VIGNETTE_STR * 2.5) forKey:kCIInputIntensityKey];
+                  if (vg.outputImage) img = vg.outputImage; }
+
+        // 3) sensor grain  (scrolled, desaturated, zero-mean random noise added on the GPU)
+        unsigned f = atomic_fetch_add(&gFrames, 1);
+        CIFilter *rnd = [CIFilter filterWithName:@"CIRandomGenerator"];
+        CIImage *noise = rnd ? rnd.outputImage : nil;
+        if (noise) {
+            noise = [noise imageByApplyingTransform:CGAffineTransformMakeTranslation((CGFloat)((f * 37) % 512),
+                                                                                     (CGFloat)((f * 53) % 512))];
+            CIFilter *cm = [CIFilter filterWithName:@"CIColorMatrix"];
+            if (cm) {
+                CGFloat s = (GRAIN_AMP / 255.0) * (2.0 / 3.0); CGFloat b = GRAIN_AMP / 255.0;
+                [cm setValue:noise forKey:kCIInputImageKey];
+                [cm setValue:[CIVector vectorWithX:s Y:s Z:s W:0] forKey:@"inputRVector"];
+                [cm setValue:[CIVector vectorWithX:s Y:s Z:s W:0] forKey:@"inputGVector"];
+                [cm setValue:[CIVector vectorWithX:s Y:s Z:s W:0] forKey:@"inputBVector"];
+                [cm setValue:[CIVector vectorWithX:0 Y:0 Z:0 W:0] forKey:@"inputAVector"];
+                [cm setValue:[CIVector vectorWithX:-b Y:-b Z:-b W:1] forKey:@"inputBiasVector"];
+                if (cm.outputImage) {
+                    CIImage *g = [cm.outputImage imageByCroppingToRect:ext];
+                    CIFilter *add = [CIFilter filterWithName:@"CIAdditionCompositing"];
+                    if (add) { [add setValue:g forKey:kCIInputImageKey];
+                               [add setValue:img forKey:kCIInputBackgroundImageKey];
+                               if (add.outputImage) img = [add.outputImage imageByCroppingToRect:ext]; }
+                }
             }
         }
-    } @catch (__unused id e) {}
-    CVPixelBufferUnlockBaseAddress(buf, 0);
+        return img;
+    } @catch (__unused id e) { return imageIn; }
 }
 
 // -[CIContext render:toCVPixelBuffer:bounds:colorSpace:]  (bounds = CGRect HFA in d0-d3, cs = x4)
 static void fb_render(id self, SEL _cmd, id image, id dstBuf, CGRect bounds, id cs) {
-    ((void (*)(id, SEL, id, id, CGRect, id))gOrigRender)(self, _cmd, image, dstBuf, bounds, cs);
-    if (dstBuf && fbState(tOff) != 1) fbPostProcess((__bridge CVPixelBufferRef)dstBuf);
+    id img = image;
+    if (fbState(tOff) != 1) img = fbApplyFilters(image);   // GPU filters on the input; no CPU buffer touch
+    ((void (*)(id, SEL, id, id, CGRect, id))gOrigRender)(self, _cmd, img, dstBuf, bounds, cs);
 }
 
 __attribute__((constructor)) static void FBRealismInit(void) {
@@ -196,7 +159,6 @@ __attribute__((constructor)) static void FBRealismInit(void) {
         notify_register_check(K_OFF, &tOff);
         notify_register_check(K_NORPPG, &tNoRppg);
         fbBuildPulse();
-        fbBuildGrain();
 
         Class ctx = objc_getClass("CIContext");
         SEL sel = @selector(render:toCVPixelBuffer:bounds:colorSpace:);
