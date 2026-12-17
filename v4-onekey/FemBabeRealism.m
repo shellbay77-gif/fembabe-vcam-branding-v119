@@ -38,8 +38,8 @@
 #define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
-#define GRAIN_AMP     4          // +/- luma levels of sensor noise
-#define VIGNETTE_STR  0.20       // 0 = none; corners reach (1-STR) brightness
+#define GRAIN_AMP     4          // +/- luma levels of sensor noise (shadow-weighted at apply time -> subtler avg)
+#define VIGNETTE_STR  0.12       // subtle, front-camera-like edge falloff (0 = none)
 #define DRIFT_AMP     0.015      // +/- 1.5% exposure wander
 #define DRIFT_W       0.33       // rad/s (~19 s period)
 #define RPPG_AMP      0.005      // 0.5% luma pulse (invisible, rPPG-detectable)
@@ -148,7 +148,9 @@ static void fbPostProcess(CVPixelBufferRef buf) {
                 int yv = row[x];
                 yv = (yv * gain16) >> 8;              // exposure drift + rPPG pulse (global)
                 yv = (yv * vrow[x]) >> 8;             // lens vignette (per-pixel static)
-                yv += grow[(x + gx) & (GRAIN_TILE - 1)];  // calibrated grain
+                int yc = yv < 0 ? 0 : (yv > 255 ? 255 : yv);
+                // shadow-weighted grain: real sensors are noisier in the shadows, quieter in highlights.
+                yv += (grow[(x + gx) & (GRAIN_TILE - 1)] * (96 + ((255 - yc) >> 2))) >> 8;
                 row[x] = (uint8_t)clamp8(yv);
             }
         }
