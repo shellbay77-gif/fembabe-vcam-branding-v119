@@ -30,10 +30,12 @@
 #include <mach/mach_time.h>
 
 // Default OFF so the camera/still path is untouched unless explicitly enabled (4.0.148 shipped it default-on and that
-// regressed shutter capture with black bars). Master: com.fembabe.realism.on must be 1 to run. rPPG sub-toggle:
-// com.fembabe.realism.norppg == 1 disables just the pulse while realism is on.
-#define K_ON     "com.fembabe.realism.on"
+// regressed shutter capture with black bars). Default ON (features kept); the shutter is protected by only ever
+// touching the 420 video frames below the still-capture resolution. Off-switch: com.fembabe.realism.off == 1 disables
+// everything; com.fembabe.realism.norppg == 1 disables just the pulse.
+#define K_OFF    "com.fembabe.realism.off"
 #define K_NORPPG "com.fembabe.realism.norppg"
+#define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
 #define GRAIN_AMP     4          // +/- luma levels of sensor noise
@@ -46,7 +48,7 @@
 #define GRAIN_TILE    256        // noise tile size
 
 static os_log_t gLog;
-static int tOn = -1, tNoRppg = -1;
+static int tOff = -1, tNoRppg = -1;
 static IMP gOrigRender;
 static _Atomic(unsigned) gFrames;
 
@@ -114,6 +116,7 @@ static void fbPostProcess(CVPixelBufferRef buf) {
     if (!buf) return;
     OSType fmt = CVPixelBufferGetPixelFormatType(buf);
     if (fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange && fmt != kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) return; // video frames only; never the still-capture buffer
+    if ((uint64_t)CVPixelBufferGetWidth(buf) * CVPixelBufferGetHeight(buf) > MAX_PIXELS) return; // skip the full-res still (the black-bar path) + heavy buffers
     if (CVPixelBufferLockBaseAddress(buf, 0) != kCVReturnSuccess) return;
     @try {
         int w = (int)CVPixelBufferGetWidthOfPlane(buf, 0);
@@ -156,7 +159,7 @@ static void fbPostProcess(CVPixelBufferRef buf) {
 // -[CIContext render:toCVPixelBuffer:bounds:colorSpace:]  (bounds = CGRect HFA in d0-d3, cs = x4)
 static void fb_render(id self, SEL _cmd, id image, id dstBuf, CGRect bounds, id cs) {
     ((void (*)(id, SEL, id, id, CGRect, id))gOrigRender)(self, _cmd, image, dstBuf, bounds, cs);
-    if (dstBuf && fbState(tOn) == 1) fbPostProcess((__bridge CVPixelBufferRef)dstBuf);
+    if (dstBuf && fbState(tOff) != 1) fbPostProcess((__bridge CVPixelBufferRef)dstBuf);
 }
 
 __attribute__((constructor)) static void FBRealismInit(void) {
@@ -166,7 +169,7 @@ __attribute__((constructor)) static void FBRealismInit(void) {
               [proc isEqualToString:@"mediaserverd"] || [proc isEqualToString:@"avconferenced"])) return;
         gLog = os_log_create("com.fembabe.realism", "cam");
 
-        notify_register_check(K_ON, &tOn);
+        notify_register_check(K_OFF, &tOff);
         notify_register_check(K_NORPPG, &tNoRppg);
         fbBuildPulse();
         fbBuildGrain();
