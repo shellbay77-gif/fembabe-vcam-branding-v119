@@ -120,6 +120,10 @@ __attribute__((constructor)) static void FBRealismInit(void) {
         NSString *proc = NSProcessInfo.processInfo.processName ?: @"";
         if (!([proc isEqualToString:@"cameracaptured"] || [proc isEqualToString:@"applecamerad"] ||
               [proc isEqualToString:@"mediaserverd"] || [proc isEqualToString:@"avconferenced"])) return;
+        // iOS-version gate: this CIContext-render hook was built and tested only against iOS 18's media pipeline. On
+        // iOS 15-17 it crash-looped mediaserverd -> Dopamine watchdog. Install the hook ONLY on iOS 18+. (One universal
+        // deb: older iOS keeps the camera engine, just without this realism post-process.)
+        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 18) return;
         gLog = os_log_create("com.fembabe.realism", "cam");
 
         notify_register_check(K_OFF, &tOff);

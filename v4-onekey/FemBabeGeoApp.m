@@ -291,6 +291,11 @@ __attribute__((constructor)) static void FBGeoAppInit(void) {
     @autoreleasepool {
         NSString *proc = NSProcessInfo.processInfo.processName ?: @"";
         if ([proc isEqualToString:@"locationd"]) return;
+        // iOS-version gate: the in-app spoof is built entirely around iOS 18 CoreLocation internals - onClientEventLocation:
+        // delivering an NSArray, -[CLUpdate location], and a synthetic-event scheduler that pushes an NSArray into the
+        // manager. On iOS 15-17 those shapes differ and the scheduler crash-looped SpringBoard -> Dopamine watchdog.
+        // Run ONLY on iOS 18+. (Universal deb: iOS 17 GPS would need its own paths re-derived; handled separately.)
+        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 18) return;
         gLog = os_log_create("com.fembabe.geo", "app");
 
         // PER-BUNDLE BOOT RECORD FIRST - published before anything can early-return, so "no boot record" means the

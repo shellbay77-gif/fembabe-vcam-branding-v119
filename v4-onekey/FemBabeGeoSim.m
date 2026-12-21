@@ -153,6 +153,9 @@ static void fbTick(void) {
 int main(void) {
     @autoreleasepool {
         gLog = os_log_create("com.fembabe.geosim", "sim");
+        // iOS-version gate: the CLSimulationManager feed was derived on iOS 18 and is only part of the iOS-18 GPS stack.
+        // On iOS 15-17 just idle (KeepAlive would otherwise relaunch us); avoids any CLSimulationManager quirks there.
+        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 18) { dispatch_main(); return 0; }
         gSelFlush = NSSelectorFromString(@"flush");
 
         notify_register_check(K_LAT, &tLat); notify_register_check(K_LNG, &tLng);
