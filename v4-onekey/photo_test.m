@@ -31,6 +31,44 @@ static NSData *zoom(CGImageRef img,int factor){
  CGContextRelease(ctx);CGColorSpaceRelease(cs);
  return data;
 }
+static CGImageRef videoDuringDecode(CGImageSourceRef src,size_t i,CFDictionaryRef opts){
+ fbCancelWarm();
+ return CGImageSourceCreateThumbnailAtIndex(src,i,opts);
+}
+static CGImageRef warningDuringDecode(CGImageSourceRef src,size_t i,CFDictionaryRef opts){
+ fbPressure(YES);
+ return CGImageSourceCreateThumbnailAtIndex(src,i,opts);
+}
+static void testImport(NSString *jpeg,NSString *p,CGImageRef direct){
+ fbDrop();fbResume=0;fbTestLevel=22;
+ BOOL (^idle)(void)=^BOOL{return NO;};
+ BOOL (^video)(void)=^BOOL{return YES;};
+ NSArray *paths=@[p,jpeg];
+ uint64_t request=fbCancelWarm();
+ assert(!fbWarmPhoto(paths,p,request,fbGeneration,video,CGImageSourceCreateThumbnailAtIndex));
+ assert(!fbWarmPhoto(paths,jpeg,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
+ fbTestLevel=19;
+ assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
+ fbTestLevel=22;
+ assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,videoDuringDecode));
+ assert(!fbBytes && !fbWarmStores);
+ assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
+ request=fbCancelWarm();
+ assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,warningDuringDecode));
+ assert(!fbBytes && !fbWarmStores);
+ fbPressure(NO);fbResume=0;
+ size_t hits=fbHits,decodes=fbDecodeCount;
+ assert(fbWarmPhoto(paths,p,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
+ assert(fbWarmStores==1 && fbPhotos.count==1 && fbBytes<=fbPixelBudget);
+ CGImageRef selected=readImage(jpeg,4032,YES);
+ assert(fbHits==hits+1 && fbDecodeCount==decodes);
+ for(int z=1;z<=8;z*=2)assert([zoom(direct,z) isEqual:zoom(selected,z)]);
+ CGImageRelease(selected);
+ CGImageRef changed=readImage(jpeg,1024,YES);
+ assert(fbHits==hits+1 && fbDecodeCount==decodes+1);
+ CGImageRelease(changed);
+ puts("PASS preload before first switch, exact zoom crops, settings mismatch fallback, active video bypass, video start and pressure cancellation");
+}
 int main(void){@autoreleasepool{
  fbPhotos=[NSMutableArray new];
  NSObject *overlay=[NSObject new];
@@ -105,6 +143,7 @@ int main(void){@autoreleasepool{
  fbPressure(NO);CGImageRelease(readImage(p,512,YES));assert(fbBytes);
  fbPressure(YES);fbPressure(NO);CGImageRelease(readImage(p,512,YES));assert(!fbBytes);
  assert([zoom(direct,4) isEqual:zoom(repeat,4)]);
+ testImport(jpeg,p,direct);
  CGImageRelease(direct);CGImageRelease(first);CGImageRelease(repeat);
  assert(CGImageGetWidth(warm)==2048);CGImageRelease(warm);
  [[NSFileManager defaultManager] removeItemAtPath:p error:nil];

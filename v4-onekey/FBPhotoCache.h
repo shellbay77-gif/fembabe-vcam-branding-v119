@@ -152,6 +152,7 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
  return image;
 }
 
+#import "FBPhotoPreload.h"
 #if TARGET_OS_IOS
 static FBDecode fbOriginalDecode;
 static uintptr_t fbPhotoCaller;
@@ -208,6 +209,7 @@ static void fbInstallPhotoCache(const void *base, Class provider){
  if(fbOriginalDecode){
   fbOriginalLoad=(void(*)(id,SEL,id))method_getImplementation(method);
   method_setImplementation(method,(IMP)fbLoadScoped);
+  fbInstallWarm(provider);
  }
 }
 #endif
