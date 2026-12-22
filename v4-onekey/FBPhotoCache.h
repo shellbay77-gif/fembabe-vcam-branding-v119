@@ -1,18 +1,17 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #include <sys/stat.h>
-#include <float.h>
 #if TARGET_OS_IOS
-#include <os/proc.h>
+#include <sys/sysctl.h>
 #endif
 
 // Store the exact ImageIO result, never the mutable output surface.
-static const size_t fbPixelBudget=32*1024*1024;
+static const size_t fbPixelBudget=48*1024*1024;
 static NSMutableArray *fbPhotos;
 static size_t fbBytes, fbGeneration, fbHits, fbMisses;
 // Aggregate diagnostics only. No image data or paths leave the cache.
 static volatile struct {
- size_t available, cost, low, tooLarge, pressure, cooldown, changed, priority, stored, unsupported;
+ size_t level, cost, low, tooLarge, pressure, cooldown, changed, priority, stored, unsupported;
 } fbCacheStats;
 // Last eight decodes, no identifying metadata. Format 1 JPEG, 2 PNG, 3 HEIF, 4 WebP.
 static volatile size_t fbDecodeSamples[8][5],fbDecodeCount;
@@ -21,8 +20,12 @@ static double fbNow(void){return NSProcessInfo.processInfo.systemUptime;}
 static void fbDrop(void){
  [fbPhotos removeAllObjects]; fbBytes=0; ++fbGeneration;
 }
-static void fbPressure(void){
- @synchronized(fbPhotos){++fbCacheStats.pressure;fbDrop(); fbResume=fbNow()+30;}
+static BOOL fbUnderPressure;
+static void fbPressure(BOOL active){
+ @synchronized(fbPhotos){
+  fbUnderPressure=active;
+  if(active){++fbCacheStats.pressure; fbDrop(); fbResume=fbNow()+30;}
+ }
 }
 static NSArray *fbStamp(NSString *path){
  struct stat s;
@@ -31,38 +34,23 @@ static NSArray *fbStamp(NSString *path){
           @(s.st_mtimespec.tv_nsec),@(s.st_ctimespec.tv_sec),@(s.st_ctimespec.tv_nsec)];
 }
 #if !TARGET_OS_IOS
-static size_t fbTestAvailable=64*1024*1024;
+static int fbTestLevel=22;
 #endif
-static size_t fbAvailable(void){
+// System pressure indicator, not a per-process byte allowance. Fail closed on unknown levels.
+static BOOL fbMemoryOK(void){
 #if TARGET_OS_IOS
- return os_proc_available_memory();
+ int level=0;
+ size_t size=sizeof level;
+ if(sysctlbyname("kern.memorystatus_level",&level,&size,NULL,0)!=0 || size!=sizeof level)level=0;
 #else
- return fbTestAvailable;
+ int level=fbTestLevel;
 #endif
+ fbCacheStats.level=level>0?level:0;
+ return level>=18 && level<=100;
 }
-static const size_t fbReserve=24*1024*1024;
-// Keep expensive decodes over cheap ones. Age out the preference after 30s.
-static BOOL fbMakeSpace(size_t cost,double seconds){
- NSMutableArray *victims=[NSMutableArray array];
- size_t remaining=fbBytes;
- double now=fbNow(), lost=0;
- while(fbPhotos.count-victims.count>=3 || remaining+cost>fbPixelBudget){
-  NSArray *pick=nil;
-  double least=DBL_MAX;
-  for(NSArray *entry in fbPhotos){
-   if([victims indexOfObjectIdenticalTo:entry]!=NSNotFound)continue;
-   double weight=(now-[entry[4] doubleValue]<30)?[entry[3] doubleValue]:0;
-   if(weight<least){pick=entry;least=weight;}
-  }
-  if(!pick)return NO;
-  lost+=least;
-  if(lost>MAX(0.050,seconds*2))return NO;
-  [victims addObject:pick];
-  remaining-=[pick[2] unsignedLongLongValue];
- }
- for(NSArray *entry in victims)[fbPhotos removeObjectIdenticalTo:entry];
- fbBytes=remaining;
- return YES;
+static BOOL fbPrefer(double seconds){
+ NSArray *old=fbPhotos.firstObject;
+ return !old || fbNow()-fbLast>=30 || seconds>[old[3] doubleValue];
 }
 typedef CGImageRef (*FBDecode)(CGImageSourceRef,size_t,CFDictionaryRef);
 static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t index,CFDictionaryRef opts,FBDecode decode){
@@ -75,23 +63,17 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
  CGImageRef hit=NULL;
  @synchronized(fbPhotos){
   generation=fbGeneration;
-  fbCacheStats.available=fbAvailable();
-  if(fbCacheStats.available<fbReserve){
-   ++fbCacheStats.low;
-   if(fbBytes)fbDrop();
-   generation=SIZE_MAX;
-  }else if(fbNow()>=fbResume){
-   NSUInteger i=[fbPhotos indexOfObjectPassingTest:^BOOL(NSArray *entry,NSUInteger n,BOOL *stop){
-    return [entry[0] isEqual:key];
-   }];
-   if(i!=NSNotFound){
-    NSArray *entry=fbPhotos[i];
+  if(fbUnderPressure || fbNow()<fbResume){
+   ++fbCacheStats.cooldown;generation=SIZE_MAX;
+  }else if(!fbMemoryOK()){
+   ++fbCacheStats.low;fbDrop();generation=SIZE_MAX;
+  }else{
+   NSArray *entry=fbPhotos.firstObject;
+   if(entry && [entry[0] isEqual:key]){
     hit=CGImageRetain((__bridge CGImageRef)entry[1]);
-    [fbPhotos removeObjectAtIndex:i];
-    [fbPhotos addObject:@[entry[0],entry[1],entry[2],entry[3],@(fbNow())]];
-    fbLast=fbNow(); ++fbHits;
+    fbLast=fbNow();++fbHits;
    }else ++fbMisses;
-  }else {++fbCacheStats.cooldown;generation=SIZE_MAX;}
+  }
  }
  if(hit)return hit;
  double start=fbNow();
@@ -120,15 +102,12 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
  @synchronized(fbPhotos){
   if(generation!=fbGeneration)return image;
   fbCacheStats.cost=cost;
-  fbCacheStats.available=fbAvailable();
-  if(fbCacheStats.available<fbReserve+cost){
-   ++fbCacheStats.low;
-   if(fbCacheStats.available<fbReserve && fbBytes)fbDrop();
-   return image;
-  }
-  for(NSArray *e in fbPhotos)if([e[0] isEqual:key])return image;
-  if(!fbMakeSpace(cost,elapsed)){++fbCacheStats.priority;return image;}
-  [fbPhotos addObject:@[key,(__bridge id)image,@(cost),@(elapsed),@(fbNow())]];
+  if(!fbMemoryOK()){++fbCacheStats.low;fbDrop();return image;}
+  if(fbPhotos.count && [fbPhotos.firstObject[0] isEqual:key])return image;
+  if(!fbPrefer(elapsed)){++fbCacheStats.priority;return image;}
+  [fbPhotos removeAllObjects];
+  fbBytes=0;
+  [fbPhotos addObject:@[key,(__bridge id)image,@(cost),@(elapsed)]];
   ++fbCacheStats.stored;
   fbBytes+=cost; fbLast=fbNow();
  }
@@ -173,14 +152,17 @@ static void fbInstallPhotoCache(const void *base, Class provider){
  static dispatch_source_t pressure,expiry;
  dispatch_queue_t queue=dispatch_get_global_queue(QOS_CLASS_UTILITY,0);
  pressure=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,
-   DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,queue);
+   DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,queue);
  expiry=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,queue);
  if(!pressure || !expiry)return;
  fbPhotos=[NSMutableArray new];
- dispatch_source_set_event_handler(pressure,^{fbPressure();});
- dispatch_source_set_timer(expiry,dispatch_time(DISPATCH_TIME_NOW,30ull*NSEC_PER_SEC),30ull*NSEC_PER_SEC,NSEC_PER_SEC);
+ dispatch_source_set_event_handler(pressure,^{
+  unsigned long flags=dispatch_source_get_data(pressure);
+  fbPressure((flags & (DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL))!=0);
+ });
+ dispatch_source_set_timer(expiry,dispatch_time(DISPATCH_TIME_NOW,10ull*NSEC_PER_SEC),10ull*NSEC_PER_SEC,NSEC_PER_SEC);
  dispatch_source_set_event_handler(expiry,^{
-  @synchronized(fbPhotos){if(fbBytes && fbNow()-fbLast>=60)fbDrop();}
+  @synchronized(fbPhotos){if(fbBytes && (fbNow()-fbLast>=30 || !fbMemoryOK()))fbDrop();}
  });
  dispatch_resume(pressure);dispatch_resume(expiry);
  fbPhotoCaller=(uintptr_t)site+20;

@@ -11,6 +11,18 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           xcrun clang -fobjc-arc -framework Foundation -framework ImageIO -framework CoreGraphics v4-onekey/photo_test.m -o photo_test
+          python3 -m venv "$RUNNER_TEMP/fixture"
+          "$RUNNER_TEMP/fixture/bin/pip" install --only-binary=:all: Pillow
+          "$RUNNER_TEMP/fixture/bin/python" - <<'PY'
+          from PIL import Image, ImageDraw
+          im=Image.new("RGB",(4032,5988),"navy")
+          draw=ImageDraw.Draw(im)
+          for i in range(0,4032,7):
+              draw.line((i,0,4032-i,5988),fill=(i%256,118,255-i%256),width=2)
+          exif=Image.Exif()
+          exif[274]=6
+          im.save("synthetic.jpg",quality=95,progressive=True,subsampling=0,exif=exif)
+          PY
           ./photo_test
       - run: |
           xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface -framework Security -framework ImageIO v4-onekey/OneKeyOverlay.m -o OneKeyOverlay.dylib

@@ -19,6 +19,17 @@ static CGImageRef readImage(NSString *path,int side,BOOL cached){
  CGImageSourceCreateThumbnailAtIndex(src,0,(__bridge CFDictionaryRef)opt);
  CFRelease(src); assert(img);return img;
 }
+static NSData *zoom(CGImageRef img,int factor){
+ NSMutableData *data=[NSMutableData dataWithLength:512*512*4];
+ CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+ CGContextRef ctx=CGBitmapContextCreate(data.mutableBytes,512,512,8,2048,cs,kCGImageAlphaPremultipliedLast);
+ assert(ctx);
+ CGFloat w=CGImageGetWidth(img)*factor,h=CGImageGetHeight(img)*factor;
+ CGContextSetInterpolationQuality(ctx,kCGInterpolationHigh);
+ CGContextDrawImage(ctx,CGRectMake(256-w/2,256-h/2,w,h),img);
+ CGContextRelease(ctx);CGColorSpaceRelease(cs);
+ return data;
+}
 int main(void){@autoreleasepool{
  fbPhotos=[NSMutableArray new];
  NSString *p=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -30,25 +41,34 @@ int main(void){@autoreleasepool{
  CFDataRef a=CGDataProviderCopyData(CGImageGetDataProvider(ref)),b=CGDataProviderCopyData(CGImageGetDataProvider(warm));
  assert(CFEqual(a,b));CFRelease(a);CFRelease(b);
  CGImageRelease(ref);CGImageRelease(cold);
- for(int i=1;i<=5;i++){CGImageRelease(readImage(p,256*i,YES));assert(fbBytes<=fbPixelBudget && fbPhotos.count<=3);}
- assert(fbHits==1 && fbPhotos.count==3);
- generate(p,512);CGImageRef changed=readImage(p,1280,YES);
+ CGImageRelease(readImage(p,1280,YES));assert(fbHits==1 && fbPhotos.count==1);
+ generate(p,512);CGImageRef changed=readImage(p,2048,YES);
  assert(CGImageGetWidth(changed)==512 && fbHits==1);CGImageRelease(changed);
- generate(p,3200);size_t n=fbBytes;CGImageRelease(readImage(p,3200,YES));assert(n==fbBytes);
- assert(fbCacheStats.tooLarge==1 && fbDecodeSamples[(fbDecodeCount-1)%8][0]==2);
- fbDrop();fbTestAvailable=fbReserve+1;
+ generate(p,3600);size_t n=fbBytes;CGImageRelease(readImage(p,3600,YES));assert(n==fbBytes);
+ assert(fbCacheStats.tooLarge==1);
+ fbTestLevel=17;
  CGImageRelease(readImage(p,512,YES));assert(!fbBytes && fbCacheStats.low==1);
- fbTestAvailable=48*1024*1024;
- CGImageRelease(readImage(p,512,YES));assert(fbBytes && fbPhotos.count==1);
- fbTestAvailable=0;
+ fbTestLevel=0;
  CGImageRelease(readImage(p,512,YES));assert(!fbBytes && fbCacheStats.low==2);
- fbTestAvailable=64*1024*1024;
- [fbPhotos addObject:@[@"slow",@0,@(fbPixelBudget),@0.95,@(fbNow())]];fbBytes=fbPixelBudget;
- assert(!fbMakeSpace(1024,0.17) && fbBytes==fbPixelBudget);
- assert(fbMakeSpace(1024,1.1) && !fbBytes);
- CGImageRelease(readImage(p,512,YES));assert(fbBytes);
- fbPressure();CGImageRelease(readImage(p,512,YES));assert(!fbBytes && !fbPhotos.count && fbCacheStats.cooldown==1);
+ fbTestLevel=21;
+ NSString *jpeg=[NSFileManager.defaultManager.currentDirectoryPath stringByAppendingPathComponent:@"synthetic.jpg"];
+ CGImageRef direct=readImage(jpeg,4032,NO);
+ CGImageRef first=readImage(jpeg,4032,YES);
+ assert(fbBytes>32*1024*1024 && fbBytes<=fbPixelBudget && fbPhotos.count==1);
+ printf("Progressive JPEG %zux%zu, %zu retained pixel bytes\n",CGImageGetWidth(first),CGImageGetHeight(first),fbBytes);
+ assert(!fbPrefer(0) && fbPrefer(100));
+ CGImageRelease(readImage(p,512,YES));
+ CGImageRef repeat=readImage(jpeg,4032,YES);
+ assert(first==repeat && fbHits==2 && fbPhotos.count==1);
+ for(int z=1;z<=8;z*=2)assert([zoom(direct,z) isEqual:zoom(repeat,z)]);
+ fbPressure(YES);assert(!fbBytes);
+ fbResume=0;
+ CGImageRelease(readImage(p,512,YES));assert(!fbBytes && fbCacheStats.cooldown==1);
+ fbPressure(NO);CGImageRelease(readImage(p,512,YES));assert(fbBytes);
+ fbPressure(YES);fbPressure(NO);CGImageRelease(readImage(p,512,YES));assert(!fbBytes);
+ assert([zoom(direct,4) isEqual:zoom(repeat,4)]);
+ CGImageRelease(direct);CGImageRelease(first);CGImageRelease(repeat);
  assert(CGImageGetWidth(warm)==2048);CGImageRelease(warm);
  [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
- puts("PASS identical P3 RGBA pixels, ownership, options, invalidation, weighted eviction, oversized bypass, adaptive memory checks, pressure cooldown, format diagnostics");
+ puts("PASS identical P3 RGBA pixels, ownership, options, invalidation, single-slot priority, oversized bypass, pressure lockout and cooldown, progressive JPEG crops 1x/2x/4x/8x");
 }}
