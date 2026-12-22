@@ -17,6 +17,13 @@ static volatile struct {
 // Last eight decodes, no identifying metadata. Format 1 JPEG, 2 PNG, 3 HEIF, 4 WebP.
 static volatile size_t fbDecodeSamples[8][5],fbDecodeCount;
 static double fbResume, fbLast;
+// Keep only the most costly rejected key, never a second image. A hit on
+// the resident photo resets the comparison so alternating photos don't thrash.
+static NSArray *fbChallenger;
+static double fbChallengerTime;
+static void fbResetDemand(void){
+ fbChallenger=nil;fbChallengerTime=0;
+}
 static double fbNow(void){return NSProcessInfo.processInfo.systemUptime;}
 // Reuse the existing Gallery heartbeat. Video/USB readiness alone must not
 // keep an inactive Gallery cache alive. No work on the camera frame path.
@@ -29,7 +36,7 @@ static BOOL fbPhotoIdle(void){
  return now-fbLast>=30 && now-atomic_load(&fbLastGallerySecond)>=30;
 }
 static void fbDrop(void){
- [fbPhotos removeAllObjects]; fbBytes=0; ++fbGeneration;
+ [fbPhotos removeAllObjects]; fbResetDemand();fbBytes=0; ++fbGeneration;
 }
 static BOOL fbUnderPressure;
 static void fbPressure(BOOL active){
@@ -68,6 +75,14 @@ static BOOL fbPrefer(double seconds){
  NSArray *old=fbPhotos.firstObject;
  return !old || fbPhotoIdle() || seconds>[old[3] doubleValue];
 }
+static BOOL fbAdmit(NSArray *key,double seconds,BOOL stale){
+ if(stale || fbPrefer(seconds))return YES;
+ if([fbChallenger isEqual:key])return YES;
+ if(seconds>=fbChallengerTime){
+  fbChallenger=key;fbChallengerTime=seconds;
+ }
+ return NO;
+}
 typedef CGImageRef (*FBDecode)(CGImageSourceRef,size_t,CFDictionaryRef);
 static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t index,CFDictionaryRef opts,FBDecode decode){
  if(!stamp || !source || index || !opts || CGImageSourceGetCount(source)!=1){
@@ -75,6 +90,7 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
   return decode(source,index,opts);
  }
  NSArray *key=@[stamp,[(__bridge NSDictionary *)opts copy]];
+ NSArray *priorStamp=nil;
  size_t generation;
  CGImageRef hit=NULL;
  @synchronized(fbPhotos){
@@ -87,8 +103,8 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
    NSArray *entry=fbPhotos.firstObject;
    if(entry && [entry[0] isEqual:key]){
     hit=CGImageRetain((__bridge CGImageRef)entry[1]);
-    fbLast=fbNow();++fbHits;
-   }else ++fbMisses;
+    fbResetDemand();fbLast=fbNow();++fbHits;
+   }else {priorStamp=entry[0][0];++fbMisses;}
   }
  }
  if(hit)return hit;
@@ -115,16 +131,18 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
   return image;
  }
  size_t cost=row*height;
+ // Check the prior file outside the cache lock, only on misses. Reimports
+ // can move a photo to a new path. Never use a different key as a hit.
+ BOOL stale=priorStamp && ![priorStamp isEqual:fbStamp(priorStamp[0])];
  @synchronized(fbPhotos){
   if(generation!=fbGeneration)return image;
   fbCacheStats.cost=cost;
   if(!fbMemoryOK()){++fbCacheStats.low;fbDrop();return image;}
   if(fbPhotos.count && [fbPhotos.firstObject[0] isEqual:key])return image;
-  // Replacing a file at the same path invalidates the previous decode, even
-  // if the new file is quicker. Never let an obsolete entry monopolize the slot.
-  NSArray *priorStamp=fbPhotos.firstObject[0][0];
-  BOOL replaced=[priorStamp.firstObject isEqual:stamp.firstObject] && ![priorStamp isEqual:stamp];
-  if(!replaced && !fbPrefer(elapsed)){++fbCacheStats.priority;return image;}
+  if(!fbAdmit(key,elapsed,stale && fbPhotos.firstObject[0][0]==priorStamp)){
+   ++fbCacheStats.priority;return image;
+  }
+  fbResetDemand();
   [fbPhotos removeAllObjects];
   fbBytes=0;
   [fbPhotos addObject:@[key,(__bridge id)image,@(cost),@(elapsed)]];

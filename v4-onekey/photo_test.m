@@ -70,6 +70,30 @@ int main(void){@autoreleasepool{
  CGImageRef repeat=readImage(jpeg,4032,YES);
  assert(first==repeat && fbHits==2 && fbPhotos.count==1);
  for(int z=1;z<=8;z*=2)assert([zoom(direct,z) isEqual:zoom(repeat,z)]);
+ // Replay a live old entry that took longer than any of the new decodes.
+ NSArray *resident=fbPhotos.firstObject;
+ fbPhotos[0]=@[resident[0],resident[1],resident[2],@1.15];
+ assert(!fbAdmit(@[@"new"],0.906,NO));
+ assert(!fbAdmit(@[@"cheap"],0.145,NO));
+ assert(fbAdmit(@[@"new"],0.912,NO));
+ fbResetDemand();
+ // A slow file at another path must earn a real hit, even with the original still present.
+ NSString *other=[p stringByAppendingString:@".jpg"];
+ assert([[NSFileManager defaultManager] copyItemAtPath:jpeg toPath:other error:NULL]);
+ CGImageRef different=readImage(other,4032,YES);
+ assert(different!=first && fbHits==2);
+ CGImageRelease(different);
+ CGImageRelease(readImage(p,512,YES));
+ CGImageRef promoted=readImage(other,4032,YES);
+ CGImageRef cached=readImage(other,4032,YES);
+ assert(promoted==cached && fbHits>=3 && fbPhotos.count==1 && fbBytes<=fbPixelBudget);
+ assert([zoom(direct,8) isEqual:zoom(cached,8)]);
+ CGImageRelease(promoted);CGImageRelease(cached);
+ assert([[NSFileManager defaultManager] removeItemAtPath:other error:NULL]);
+ CGImageRef replacement=readImage(p,512,YES),reuse=readImage(p,512,YES);
+ assert(replacement==reuse && CGImageGetWidth(reuse)==512);
+ CGImageRelease(replacement);CGImageRelease(reuse);
+ puts("PASS repeated slow misses, intervening cheap load, different paths, exact hit, deleted resident replacement");
  fbLast=fbNow()-60;
  atomic_store(&fbLastGallerySecond,0);
  fbTrimPhotos();assert(!fbBytes);
