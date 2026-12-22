@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #include <sys/stat.h>
+#include <float.h>
 #if TARGET_OS_IOS
 #include <os/proc.h>
 #endif
@@ -9,13 +10,19 @@
 static const size_t fbPixelBudget=32*1024*1024;
 static NSMutableArray *fbPhotos;
 static size_t fbBytes, fbGeneration, fbHits, fbMisses;
+// Aggregate diagnostics only. No image data or paths leave the cache.
+static volatile struct {
+ size_t available, cost, low, tooLarge, pressure, cooldown, changed, priority, stored, unsupported;
+} fbCacheStats;
+// Last eight decodes, no identifying metadata. Format 1 JPEG, 2 PNG, 3 HEIF, 4 WebP.
+static volatile size_t fbDecodeSamples[8][5],fbDecodeCount;
 static double fbResume, fbLast;
 static double fbNow(void){return NSProcessInfo.processInfo.systemUptime;}
 static void fbDrop(void){
  [fbPhotos removeAllObjects]; fbBytes=0; ++fbGeneration;
 }
 static void fbPressure(void){
- @synchronized(fbPhotos){fbDrop(); fbResume=fbNow()+30;}
+ @synchronized(fbPhotos){++fbCacheStats.pressure;fbDrop(); fbResume=fbNow()+30;}
 }
 static NSArray *fbStamp(NSString *path){
  struct stat s;
@@ -23,50 +30,106 @@ static NSArray *fbStamp(NSString *path){
  return @[path,@(s.st_dev),@(s.st_ino),@(s.st_size),@(s.st_mtimespec.tv_sec),
           @(s.st_mtimespec.tv_nsec),@(s.st_ctimespec.tv_sec),@(s.st_ctimespec.tv_nsec)];
 }
-static BOOL fbRoom(void){
-#if TARGET_OS_IOS
- return os_proc_available_memory()>128*1024*1024;
-#else
- return YES;
+#if !TARGET_OS_IOS
+static size_t fbTestAvailable=64*1024*1024;
 #endif
+static size_t fbAvailable(void){
+#if TARGET_OS_IOS
+ return os_proc_available_memory();
+#else
+ return fbTestAvailable;
+#endif
+}
+static const size_t fbReserve=24*1024*1024;
+// Keep expensive decodes over cheap ones. Age out the preference after 30s.
+static BOOL fbMakeSpace(size_t cost,double seconds){
+ NSMutableArray *victims=[NSMutableArray array];
+ size_t remaining=fbBytes;
+ double now=fbNow(), lost=0;
+ while(fbPhotos.count-victims.count>=3 || remaining+cost>fbPixelBudget){
+  NSArray *pick=nil;
+  double least=DBL_MAX;
+  for(NSArray *entry in fbPhotos){
+   if([victims indexOfObjectIdenticalTo:entry]!=NSNotFound)continue;
+   double weight=(now-[entry[4] doubleValue]<30)?[entry[3] doubleValue]:0;
+   if(weight<least){pick=entry;least=weight;}
+  }
+  if(!pick)return NO;
+  lost+=least;
+  if(lost>MAX(0.050,seconds*2))return NO;
+  [victims addObject:pick];
+  remaining-=[pick[2] unsignedLongLongValue];
+ }
+ for(NSArray *entry in victims)[fbPhotos removeObjectIdenticalTo:entry];
+ fbBytes=remaining;
+ return YES;
 }
 typedef CGImageRef (*FBDecode)(CGImageSourceRef,size_t,CFDictionaryRef);
 static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t index,CFDictionaryRef opts,FBDecode decode){
- if(!stamp || !source || index || !opts || CGImageSourceGetCount(source)!=1)
+ if(!stamp || !source || index || !opts || CGImageSourceGetCount(source)!=1){
+  @synchronized(fbPhotos){++fbCacheStats.unsupported;}
   return decode(source,index,opts);
- if(!fbRoom()){fbPressure();return decode(source,index,opts);}
+ }
  NSArray *key=@[stamp,[(__bridge NSDictionary *)opts copy]];
  size_t generation;
  CGImageRef hit=NULL;
  @synchronized(fbPhotos){
   generation=fbGeneration;
-  if(fbNow()>=fbResume){
+  fbCacheStats.available=fbAvailable();
+  if(fbCacheStats.available<fbReserve){
+   ++fbCacheStats.low;
+   if(fbBytes)fbDrop();
+   generation=SIZE_MAX;
+  }else if(fbNow()>=fbResume){
    NSUInteger i=[fbPhotos indexOfObjectPassingTest:^BOOL(NSArray *entry,NSUInteger n,BOOL *stop){
     return [entry[0] isEqual:key];
    }];
    if(i!=NSNotFound){
     NSArray *entry=fbPhotos[i];
     hit=CGImageRetain((__bridge CGImageRef)entry[1]);
-    [fbPhotos removeObjectAtIndex:i]; [fbPhotos addObject:entry];
+    [fbPhotos removeObjectAtIndex:i];
+    [fbPhotos addObject:@[entry[0],entry[1],entry[2],entry[3],@(fbNow())]];
     fbLast=fbNow(); ++fbHits;
    }else ++fbMisses;
-  }else generation=SIZE_MAX;
+  }else {++fbCacheStats.cooldown;generation=SIZE_MAX;}
  }
  if(hit)return hit;
+ double start=fbNow();
  CGImageRef image=decode(source,index,opts);
- if(!image || generation==SIZE_MAX)return image;
+ double elapsed=fbNow()-start;
+ if(!image)return image;
  size_t row=CGImageGetBytesPerRow(image), height=CGImageGetHeight(image);
- if(!row || !height || row>fbPixelBudget/height || ![stamp isEqual:fbStamp(stamp[0])])return image;
- if(!fbRoom()){fbPressure();return image;}
+ NSString *uti=(__bridge NSString *)CGImageSourceGetType(source);
+ size_t format=[uti isEqual:@"public.jpeg"]?1:[uti isEqual:@"public.png"]?2:
+  ([uti isEqual:@"public.heic"]||[uti isEqual:@"public.heif"])?3:[uti isEqual:@"org.webmproject.webp"]?4:0;
+ @synchronized(fbPhotos){
+  volatile size_t *sample=fbDecodeSamples[fbDecodeCount%8];
+  sample[0]=format;sample[1]=CGImageGetWidth(image);sample[2]=height;
+  sample[3]=row*height;sample[4]=(size_t)(elapsed*1000);++fbDecodeCount;
+ }
+ if(generation==SIZE_MAX)return image;
+ if(![stamp isEqual:fbStamp(stamp[0])]){
+  @synchronized(fbPhotos){++fbCacheStats.changed;}
+  return image;
+ }
+ if(!row || !height || row>fbPixelBudget/height){
+  @synchronized(fbPhotos){++fbCacheStats.tooLarge;}
+  return image;
+ }
  size_t cost=row*height;
  @synchronized(fbPhotos){
   if(generation!=fbGeneration)return image;
-  for(NSArray *e in fbPhotos)if([e[0] isEqual:key])return image;
-  while(fbPhotos.count>=3 || fbBytes+cost>fbPixelBudget){
-   fbBytes-=[fbPhotos.firstObject[2] unsignedLongLongValue];
-   [fbPhotos removeObjectAtIndex:0];
+  fbCacheStats.cost=cost;
+  fbCacheStats.available=fbAvailable();
+  if(fbCacheStats.available<fbReserve+cost){
+   ++fbCacheStats.low;
+   if(fbCacheStats.available<fbReserve && fbBytes)fbDrop();
+   return image;
   }
-  [fbPhotos addObject:@[key,(__bridge id)image,@(cost)]];
+  for(NSArray *e in fbPhotos)if([e[0] isEqual:key])return image;
+  if(!fbMakeSpace(cost,elapsed)){++fbCacheStats.priority;return image;}
+  [fbPhotos addObject:@[key,(__bridge id)image,@(cost),@(elapsed),@(fbNow())]];
+  ++fbCacheStats.stored;
   fbBytes+=cost; fbLast=fbNow();
  }
  return image;
