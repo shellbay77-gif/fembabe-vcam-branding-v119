@@ -32,6 +32,7 @@ static NSData *zoom(CGImageRef img,int factor){
  return data;
 }
 static CGImageRef videoDuringDecode(CGImageSourceRef src,size_t i,CFDictionaryRef opts){
+ assert(fbBytes==0 && !fbPhotos.count);
  fbCancelWarm();
  return CGImageSourceCreateThumbnailAtIndex(src,i,opts);
 }
@@ -50,13 +51,26 @@ static void testImport(NSString *jpeg,NSString *p,CGImageRef direct){
  fbTestLevel=19;
  assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
  fbTestLevel=22;
+ atomic_store(&fbLoadsActive,1);
+ assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
+ atomic_store(&fbLoadsActive,0);
+ CGImageRelease(readImage(p,512,YES));assert(fbBytes);
  assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,videoDuringDecode));
  assert(!fbBytes && !fbWarmStores);
  assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
  request=fbCancelWarm();
  assert(!fbWarmPhoto(paths,p,request,fbGeneration,idle,warningDuringDecode));
  assert(!fbBytes && !fbWarmStores);
- fbPressure(NO);fbResume=0;
+ double t=fbResume;
+ fbTestPressure=1;fbRecheckPressure(t-1);assert(fbUnderPressure && !fbNormalSamples);
+ fbTestPressure=2;fbRecheckPressure(t+1);assert(fbUnderPressure);
+ fbTestPressure=1;fbRecheckPressure(t+4);assert(fbUnderPressure);
+ fbTestPressure=0;fbRecheckPressure(t+7);assert(fbUnderPressure && !fbNormalSamples);
+ fbTestPressure=1;fbTestLevel=17;fbRecheckPressure(t+10);assert(fbUnderPressure && !fbNormalSamples);
+ fbTestLevel=22;fbRecheckPressure(t+13);fbRecheckPressure(t+14);assert(fbUnderPressure);
+ fbRecheckPressure(t+16);assert(!fbUnderPressure && fbPressureRecovered==1);
+ fbResume=0;
+ puts("PASS no preload during foreground load, cleared previous photo, continued pressure/unknown blocked, confirmed normal recovery");
  size_t hits=fbHits,decodes=fbDecodeCount;
  assert(fbWarmPhoto(paths,p,request,fbGeneration,idle,CGImageSourceCreateThumbnailAtIndex));
  assert(fbWarmStores==1 && fbPhotos.count==1 && fbBytes<=fbPixelBudget);

@@ -6,7 +6,7 @@ static volatile size_t fbImportCount,fbWarmStarts,fbWarmStores,fbWarmSkips;
 static uint64_t fbCancelWarm(void){return atomic_fetch_add(&fbImportTicket,1)+1;}
 static BOOL fbWarmAllowed(uint64_t ticket,size_t generation){
  // Called under the storage lock. More conservative than a normal cache hit.
- return ticket==atomic_load(&fbImportTicket) && generation==fbGeneration &&
+ return !atomic_load(&fbLoadsActive) && ticket==atomic_load(&fbImportTicket) && generation==fbGeneration &&
   !fbUnderPressure && fbNow()>=fbResume && fbMemoryOK() && fbCacheStats.level>=20;
 }
 static NSArray *fbWarmCandidate(NSArray *paths){
@@ -61,6 +61,15 @@ static BOOL fbWarmPhoto(NSArray *paths,NSString *current,uint64_t ticket,size_t 
   if(!fbWarmSizeOK(src) || playing())return NO;
   @synchronized(fbPhotos){
    if(!fbWarmAllowed(ticket,generation))return NO;
+   // Never begin speculative decoding while retaining another photo.
+   // Leave a costly resident in this selection alone.
+   NSArray *old=fbPhotos.firstObject;
+   if(old){
+    NSArray *prior=old[0][0];
+    if([paths containsObject:prior[0]] &&
+       ([old[3] doubleValue]>=0.30 || [prior[3] longLongValue]>=[stamp[3] longLongValue]))return NO;
+    [fbPhotos removeAllObjects];fbBytes=0;fbResetDemand();
+   }
    ++fbWarmStarts;
   }
   double start=fbNow();
@@ -112,8 +121,13 @@ static void fbAfterImport(id provider,SEL cmd,id removed,id kept){
  __weak id weakProvider=provider;
  __block size_t generation;
  @synchronized(fbPhotos){generation=fbGeneration;++fbImportCount;}
- // Let the engine initiate the foreground item first. No waiting on this queue from the loader.
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),queue,^{@autoreleasepool{
+ // Only the background queue waits. Give the initial photo time to finish
+ // and its temporary decoder allocations time to drain.
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,350*NSEC_PER_MSEC),queue,^{@autoreleasepool{
+  for(unsigned i=0;i<15 && atomic_load(&fbLoadsActive);++i){
+   if(ticket!=atomic_load(&fbImportTicket))return;
+   [NSThread sleepForTimeInterval:0.1];
+  }
   if(ticket!=atomic_load(&fbImportTicket))return;
   id obj=weakProvider;if(!obj)return;
   @try{
