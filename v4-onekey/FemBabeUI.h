@@ -13,6 +13,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import "FBPhotoCache.h"
 static IMP original,originalLogin;
 static IMP originalExpired;
 static char busyKey, inputKey, themeQueuedKey, themeRefreshingKey;
@@ -2078,6 +2079,7 @@ static void install(unsigned attempt){
    installCropFirstPreview(avsImageBase);
    startReadinessPublisher();
    installPerMediaSettings();
+   fbInstallPhotoCache(avsImageBase,localData);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);

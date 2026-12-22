@@ -1,0 +1,23 @@
+name: Gallery cache test
+on:
+  push:
+    branches: [gallery-cache-test1]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          xcrun clang -fobjc-arc -framework Foundation -framework ImageIO -framework CoreGraphics v4-onekey/photo_test.m -o photo_test
+          ./photo_test
+      - run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -fobjc-arc -dynamiclib -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework IOSurface -framework Security -framework ImageIO v4-onekey/OneKeyOverlay.m -o OneKeyOverlay.dylib
+          brew install ldid
+          ldid -S OneKeyOverlay.dylib
+          lipo -verify_arch arm64 arm64e OneKeyOverlay.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gallery-cache
+          path: OneKeyOverlay.dylib
