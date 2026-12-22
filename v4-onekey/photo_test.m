@@ -83,6 +83,31 @@ static void testImport(NSString *jpeg,NSString *p,CGImageRef direct){
  CGImageRelease(changed);
  puts("PASS preload before first switch, exact zoom crops, settings mismatch fallback, active video bypass, video start and pressure cancellation");
 }
+static void testRetention(NSString *jpeg,NSString *p){
+ fbDrop();fbResume=0;fbTestLevel=21;fbTestPressure=1;
+ CGImageRef first=readImage(jpeg,4032,YES);
+ size_t n=fbDecodeCount,hits=fbHits,kept=fbRetainedHits,bytes=fbBytes;
+ int levels[]={19,19,19,15,17,22,21};
+ for(int i=0;i<7;i++){
+  fbTestLevel=levels[i];fbTrimPhotos();
+  CGImageRef next=readImage(jpeg,4032,YES);
+  assert(first==next && fbBytes==bytes && fbDecodeCount==n);
+  CGImageRelease(next);
+ }
+ assert(fbHits==hits+7 && fbRetainedHits==kept+2);
+ fbTestLevel=16;
+ CGImageRelease(readImage(p,512,YES));
+ assert(fbBytes==bytes && fbPhotos.count==1 && fbDecodeCount==n+1);
+ fbTestLevel=14;fbTrimPhotos();assert(!fbBytes);
+ fbTestLevel=17;CGImageRelease(readImage(p,512,YES));assert(!fbBytes);
+ for(int state=0;state<=4;state+=2){
+  fbTestLevel=21;CGImageRelease(readImage(p,512,YES));assert(fbBytes);
+  fbTestLevel=16;fbTestPressure=state;fbTrimPhotos();assert(!fbBytes);
+ }
+ fbTestLevel=21;fbTestPressure=1;
+ CGImageRelease(first);
+ puts("PASS Cache7 trace replay: 7/7 warm returns, no admission below 18, trim at 14 or unknown/warning/critical pressure");
+}
 int main(void){@autoreleasepool{
  fbPhotos=[NSMutableArray new];
  NSObject *overlay=[NSObject new];
@@ -158,6 +183,7 @@ int main(void){@autoreleasepool{
  fbPressure(YES);fbPressure(NO);CGImageRelease(readImage(p,512,YES));assert(!fbBytes);
  assert([zoom(direct,4) isEqual:zoom(repeat,4)]);
  testImport(jpeg,p,direct);
+ testRetention(jpeg,p);
  CGImageRelease(direct);CGImageRelease(first);CGImageRelease(repeat);
  assert(CGImageGetWidth(warm)==2048);CGImageRelease(warm);
  [[NSFileManager defaultManager] removeItemAtPath:p error:nil];

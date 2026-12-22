@@ -74,26 +74,35 @@ static BOOL fbMemoryOK(void){
 }
 // The event stream can leave a warning latched. Require positive evidence
 // of recovery rather than treating an elapsed timer as a normal event.
-static void fbRecheckPressure(double now){
- if(!fbUnderPressure || now<fbResume || now-fbLastNormalSample<2)return;
- ++fbPressureRechecks;
- fbLastNormalSample=now;
+static BOOL fbNormalPressure(void){
 #if TARGET_OS_IOS
  uint32_t pressure=0;
  size_t size=sizeof pressure;
  if(sysctlbyname("kern.memorystatus_vm_pressure_level",&pressure,&size,NULL,0)!=0 ||
-    size!=sizeof pressure){++fbPressureUnavailable;fbNormalSamples=0;return;}
- BOOL normal=pressure==DISPATCH_MEMORYPRESSURE_NORMAL;
+    size!=sizeof pressure){++fbPressureUnavailable;return NO;}
+ return pressure==DISPATCH_MEMORYPRESSURE_NORMAL;
 #else
- BOOL normal=fbTestPressure==1;
+ return fbTestPressure==1;
 #endif
- if(!normal || !fbMemoryOK() || fbCacheStats.level<20){fbNormalSamples=0;return;}
+}
+static volatile size_t fbRetainedHits;
+// Called immediately after a failed admission check. Keep existing pixels
+// through a narrow dip only if the kernel confirms normal pressure.
+static BOOL fbKeepResident(void){
+ return fbBytes && !fbUnderPressure && fbNow()>=fbResume &&
+        fbCacheStats.level>=15 && fbCacheStats.level<18 && fbNormalPressure();
+}
+static void fbRecheckPressure(double now){
+ if(!fbUnderPressure || now<fbResume || now-fbLastNormalSample<2)return;
+ ++fbPressureRechecks;
+ fbLastNormalSample=now;
+ if(!fbNormalPressure() || !fbMemoryOK() || fbCacheStats.level<20){fbNormalSamples=0;return;}
  if(++fbNormalSamples>=2){fbUnderPressure=NO;fbNormalSamples=0;++fbPressureRecovered;}
 }
 static void fbTrimPhotos(void){
  @synchronized(fbPhotos){
   fbRecheckPressure(fbNow());
-  if(fbBytes && (fbPhotoIdle() || !fbMemoryOK()))fbDrop();
+  if(fbBytes && (fbPhotoIdle() || (!fbMemoryOK() && !fbKeepResident())))fbDrop();
  }
 }
 static BOOL fbPrefer(double seconds){
@@ -123,14 +132,17 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
   fbRecheckPressure(fbNow());
   if(fbUnderPressure || fbNow()<fbResume){
    ++fbCacheStats.cooldown;generation=SIZE_MAX;
-  }else if(!fbMemoryOK()){
+  }else if(!fbMemoryOK() && !fbKeepResident()){
    ++fbCacheStats.low;fbDrop();generation=SIZE_MAX;
   }else{
    NSArray *entry=fbPhotos.firstObject;
    if(entry && [entry[0] isEqual:key]){
     hit=CGImageRetain((__bridge CGImageRef)entry[1]);
+    if(fbCacheStats.level<18)++fbRetainedHits;
     fbResetDemand();fbLast=fbNow();++fbHits;
-  }else {
+   }else if(fbCacheStats.level<18){
+    ++fbCacheStats.low;generation=SIZE_MAX;
+   }else {
     priorStamp=entry[0][0];
     // A cheap still need not remain resident across a much larger JPEG decode.
     if(entry && [entry[3] doubleValue]<0.30 && fbBytes>fbPixelBudget/2 &&
@@ -171,7 +183,7 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
  @synchronized(fbPhotos){
   if(generation!=fbGeneration)return image;
   fbCacheStats.cost=cost;
-  if(!fbMemoryOK()){++fbCacheStats.low;fbDrop();return image;}
+  if(!fbMemoryOK()){++fbCacheStats.low;if(!fbKeepResident())fbDrop();return image;}
   if(fbPhotos.count && [fbPhotos.firstObject[0] isEqual:key])return image;
   if(!fbAdmit(key,elapsed,stale && fbPhotos.firstObject[0][0]==priorStamp)){
    ++fbCacheStats.priority;return image;
