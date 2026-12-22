@@ -14,6 +14,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import "FBPhotoCache.h"
+#import "FBSelection.h"
 static IMP original,originalLogin;
 static IMP originalExpired;
 static char busyKey, inputKey, themeQueuedKey, themeRefreshingKey;
@@ -1931,7 +1932,7 @@ static void perMediaPublishTransform(id o){
  else if(rt&&strcmp(rt,"v20@0:8i16")==0)((void(*)(id,SEL,int))objc_msgSend)(o,retry,0);
  @try{((void(*)(id,SEL))objc_msgSend)(o,post);}@catch(__unused NSException *e){}
 }
-static void perMediaApply(id o,NSDictionary *d){
+static void perMediaApply(id o,NSDictionary *d,NSObject *visit){
  BOOL changed=NO;
  for(NSString *k in perMediaDoubles()){
   NSNumber *v=d[k];if(!v||!perMediaTypes(o,k,"d16@0:8","v24@0:8d16"))continue;
@@ -1957,17 +1958,21 @@ static void perMediaApply(id o,NSDictionary *d){
   // Publish now and twice more shortly after (the engine's own apply also re-posts from a timer).
   perMediaPublishTransform(o);
   __weak id weak=o;
-  for(int i=1;i<=2;i++)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,i*250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{id x=weak;if(x)perMediaPublishTransform(x);});
+  for(int i=1;i<=2;i++)dispatch_after(dispatch_time(DISPATCH_TIME_NOW,i*250*NSEC_PER_MSEC),dispatch_get_main_queue(),^{id x=weak;if(fbStillVisiting(x,visit))perMediaPublishTransform(x);});
  }
 }
 static void perMediaSave(void){
+ static dispatch_queue_t writer;
+ static dispatch_once_t once;
+ dispatch_once(&once,^{writer=dispatch_queue_create("com.fembabe.gallery.settings",DISPATCH_QUEUE_SERIAL);});
  NSDictionary *copy=[perMediaStore copy];
- dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0),^{[copy writeToFile:FB_PERMEDIA_PATH atomically:YES];});
+ dispatch_async(writer,^{[copy writeToFile:FB_PERMEDIA_PATH atomically:YES];});
 }
 static void setLastMediaKeyHook(id self,SEL cmd,id key){
  id old=nil;
  @try{if([self respondsToSelector:sel_registerName("lastMediaKey")])old=((id(*)(id,SEL))objc_msgSend)(self,sel_registerName("lastMediaKey"));}@catch(__unused NSException *e){}
  BOOL switching=[old isKindOfClass:NSString.class]&&[key isKindOfClass:NSString.class]&&![old isEqualToString:key];
+ NSObject *visit=(switching || !old || !key)?fbNewVisit(self):nil;
  if(switching){
   if(!perMediaStore){perMediaStore=[[NSDictionary dictionaryWithContentsOfFile:FB_PERMEDIA_PATH] mutableCopy]?:[NSMutableDictionary dictionary];}
   @try{perMediaStore[old]=perMediaSnapshot(self);}@catch(__unused NSException *e){}
@@ -1980,10 +1985,10 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
  if(![saved isKindOfClass:NSDictionary.class])return;                // never adjusted: the engine's own behaviour
  __weak id weakSelf=self;NSString *wanted=[key copy];
  void (^apply)(void)=^{
-  id o=weakSelf;if(!o)return;
+  id o=weakSelf;if(!fbStillVisiting(o,visit))return;
   id now=((id(*)(id,SEL))objc_msgSend)(o,sel_registerName("lastMediaKey"));
   if(![now isKindOfClass:NSString.class]||![now isEqualToString:wanted])return;   // switched on again meanwhile
-  @try{perMediaApply(o,saved);}@catch(__unused NSException *e){}
+  @try{perMediaApply(o,saved,visit);}@catch(__unused NSException *e){}
  };
  // After the engine's own reset (same main-queue turn), and once more shortly after in case it lands later.
  dispatch_async(dispatch_get_main_queue(),apply);
@@ -2014,7 +2019,11 @@ static void startReadinessPublisher(void){
  dispatch_source_set_event_handler(timer,^{
   if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
   BOOL ready=NO;
-  @try{ready=(galleryReady()||remoteLinkReady()||remoteStreamReady());}@catch(__unused NSException *e){ready=NO;}
+  @try{
+   BOOL gallery=galleryReady();
+   if(gallery)fbNoteGalleryReady();
+   ready=(gallery||remoteLinkReady()||remoteStreamReady());
+  }@catch(__unused NSException *e){ready=NO;}
   if(ready){
    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
    if(notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK)lastReady=1;

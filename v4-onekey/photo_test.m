@@ -1,4 +1,5 @@
 #import "FBPhotoCache.h"
+#import "FBSelection.h"
 #include <assert.h>
 static void generate(NSString *path,size_t side){
  CGColorSpaceRef cs=CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
@@ -32,6 +33,10 @@ static NSData *zoom(CGImageRef img,int factor){
 }
 int main(void){@autoreleasepool{
  fbPhotos=[NSMutableArray new];
+ NSObject *overlay=[NSObject new];
+ NSObject *a=fbNewVisit(overlay), *bVisit=fbNewVisit(overlay), *again=fbNewVisit(overlay);
+ assert(!fbStillVisiting(overlay,a) && !fbStillVisiting(overlay,bVisit));
+ assert(fbStillVisiting(overlay,again) && !fbStillVisiting(nil,again));
  NSString *p=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
  generate(p,2048);
  CGImageRef ref=readImage(p,2048,NO),cold=readImage(p,2048,YES),warm=readImage(p,2048,YES);
@@ -46,7 +51,8 @@ int main(void){@autoreleasepool{
  assert(CGImageGetWidth(changed)==512 && fbHits==1);CGImageRelease(changed);
  generate(p,3600);size_t n=fbBytes;CGImageRelease(readImage(p,3600,YES));assert(n==fbBytes);
  assert(fbCacheStats.tooLarge==1);
- fbTestLevel=17;
+ fbNoteGalleryReady();fbLast=fbNow()-180;
+ fbTestLevel=17;fbTrimPhotos();assert(!fbBytes);
  CGImageRelease(readImage(p,512,YES));assert(!fbBytes && fbCacheStats.low==1);
  fbTestLevel=0;
  CGImageRelease(readImage(p,512,YES));assert(!fbBytes && fbCacheStats.low==2);
@@ -57,10 +63,18 @@ int main(void){@autoreleasepool{
  assert(fbBytes>32*1024*1024 && fbBytes<=fbPixelBudget && fbPhotos.count==1);
  printf("Progressive JPEG %zux%zu, %zu retained pixel bytes\n",CGImageGetWidth(first),CGImageGetHeight(first),fbBytes);
  assert(!fbPrefer(0) && fbPrefer(100));
+ fbLast=fbNow()-3600;
+ fbNoteGalleryReady();fbTrimPhotos();
+ assert(fbBytes && !fbPhotoIdle() && !fbPrefer(0));
  CGImageRelease(readImage(p,512,YES));
  CGImageRef repeat=readImage(jpeg,4032,YES);
  assert(first==repeat && fbHits==2 && fbPhotos.count==1);
  for(int z=1;z<=8;z*=2)assert([zoom(direct,z) isEqual:zoom(repeat,z)]);
+ fbLast=fbNow()-60;
+ atomic_store(&fbLastGallerySecond,0);
+ fbTrimPhotos();assert(!fbBytes);
+ CGImageRelease(readImage(p,512,YES));assert(fbBytes);
+ puts("PASS active retention after simulated hour, idle eviction, low-memory eviction and A-B-A callback guard");
  fbPressure(YES);assert(!fbBytes);
  fbResume=0;
  CGImageRelease(readImage(p,512,YES));assert(!fbBytes && fbCacheStats.cooldown==1);

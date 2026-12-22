@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #include <sys/stat.h>
+#include <stdatomic.h>
 #if TARGET_OS_IOS
 #include <sys/sysctl.h>
 #endif
@@ -17,6 +18,16 @@ static volatile struct {
 static volatile size_t fbDecodeSamples[8][5],fbDecodeCount;
 static double fbResume, fbLast;
 static double fbNow(void){return NSProcessInfo.processInfo.systemUptime;}
+// Reuse the existing Gallery heartbeat. Video/USB readiness alone must not
+// keep an inactive Gallery cache alive. No work on the camera frame path.
+static _Atomic uint64_t fbLastGallerySecond;
+static void fbNoteGalleryReady(void){
+ atomic_store(&fbLastGallerySecond,(uint64_t)fbNow());
+}
+static BOOL fbPhotoIdle(void){
+ double now=fbNow();
+ return now-fbLast>=30 && now-atomic_load(&fbLastGallerySecond)>=30;
+}
 static void fbDrop(void){
  [fbPhotos removeAllObjects]; fbBytes=0; ++fbGeneration;
 }
@@ -48,9 +59,14 @@ static BOOL fbMemoryOK(void){
  fbCacheStats.level=level>0?level:0;
  return level>=18 && level<=100;
 }
+static void fbTrimPhotos(void){
+ @synchronized(fbPhotos){
+  if(fbBytes && (fbPhotoIdle() || !fbMemoryOK()))fbDrop();
+ }
+}
 static BOOL fbPrefer(double seconds){
  NSArray *old=fbPhotos.firstObject;
- return !old || fbNow()-fbLast>=30 || seconds>[old[3] doubleValue];
+ return !old || fbPhotoIdle() || seconds>[old[3] doubleValue];
 }
 typedef CGImageRef (*FBDecode)(CGImageSourceRef,size_t,CFDictionaryRef);
 static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t index,CFDictionaryRef opts,FBDecode decode){
@@ -104,7 +120,11 @@ static CGImageRef fbReadPhoto(NSArray *stamp,CGImageSourceRef source,size_t inde
   fbCacheStats.cost=cost;
   if(!fbMemoryOK()){++fbCacheStats.low;fbDrop();return image;}
   if(fbPhotos.count && [fbPhotos.firstObject[0] isEqual:key])return image;
-  if(!fbPrefer(elapsed)){++fbCacheStats.priority;return image;}
+  // Replacing a file at the same path invalidates the previous decode, even
+  // if the new file is quicker. Never let an obsolete entry monopolize the slot.
+  NSArray *priorStamp=fbPhotos.firstObject[0][0];
+  BOOL replaced=[priorStamp.firstObject isEqual:stamp.firstObject] && ![priorStamp isEqual:stamp];
+  if(!replaced && !fbPrefer(elapsed)){++fbCacheStats.priority;return image;}
   [fbPhotos removeAllObjects];
   fbBytes=0;
   [fbPhotos addObject:@[key,(__bridge id)image,@(cost),@(elapsed)]];
@@ -162,7 +182,7 @@ static void fbInstallPhotoCache(const void *base, Class provider){
  });
  dispatch_source_set_timer(expiry,dispatch_time(DISPATCH_TIME_NOW,10ull*NSEC_PER_SEC),10ull*NSEC_PER_SEC,NSEC_PER_SEC);
  dispatch_source_set_event_handler(expiry,^{
-  @synchronized(fbPhotos){if(fbBytes && (fbNow()-fbLast>=30 || !fbMemoryOK()))fbDrop();}
+  fbTrimPhotos();
  });
  dispatch_resume(pressure);dispatch_resume(expiry);
  fbPhotoCaller=(uintptr_t)site+20;
