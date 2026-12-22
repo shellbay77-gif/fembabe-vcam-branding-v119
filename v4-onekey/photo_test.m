@@ -34,8 +34,8 @@ static NSData *zoom(CGImageRef img,int factor){
 int main(void){@autoreleasepool{
  fbPhotos=[NSMutableArray new];
  NSObject *overlay=[NSObject new];
- NSObject *a=fbNewVisit(overlay), *bVisit=fbNewVisit(overlay), *again=fbNewVisit(overlay);
- assert(!fbStillVisiting(overlay,a) && !fbStillVisiting(overlay,bVisit));
+ NSObject *aVisit=fbNewVisit(overlay), *bVisit=fbNewVisit(overlay), *again=fbNewVisit(overlay);
+ assert(!fbStillVisiting(overlay,aVisit) && !fbStillVisiting(overlay,bVisit));
  assert(fbStillVisiting(overlay,again) && !fbStillVisiting(nil,again));
  NSString *p=[NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
  generate(p,2048);
