@@ -1,0 +1,23 @@
+name: AfterClose standalone test
+on:
+  push:
+    branches: [dismissed-apps-test1]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          xcrun clang -arch arm64 -fobjc-arc -framework Foundation dismissed/tests.m -o tests-app
+          ./tests-app
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=18.0 -fobjc-arc -O2 -dynamiclib -framework Foundation -install_name @rpath/AfterClose.dylib dismissed/AfterClose.m -o AfterClose.dylib
+          brew install ldid
+          ldid -S AfterClose.dylib
+          lipo AfterClose.dylib -verify_arch arm64e
+          otool -L AfterClose.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AfterClose
+          path: AfterClose.dylib
