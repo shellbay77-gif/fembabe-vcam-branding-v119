@@ -14,7 +14,7 @@ static BOOL scheduled;
 static const double grace=15, retry=120;
 typedef struct {
  BOOL armed;
- pid_t seen,attempted;
+ pid_t seen;
  double since,lastRequest;
 } Watch;
 static Watch watches[4];
@@ -102,17 +102,19 @@ static void checkWatch(id sender,NSUInteger i,double now){
  Watch *w=&watches[i];
  if(!w->armed)return;
  NSString *bid=targets[i];
- if(!sender || model!=sender || cardState(sender,bid)!=0){resetWatch(w);return;}
+ if((w->seen && now-w->since>25) || !sender || model!=sender || cardState(sender,bid)!=0){resetWatch(w);return;}
  BOOL front=NO;
  pid_t p=eligible(bid,&front);
- if(front){resetWatch(w);return;}
- if(!p || w->seen!=p){w->seen=p;w->since=now;return;}
- if(w->attempted==p || now-w->since<grace ||
-    (w->lastRequest>0 && now-w->lastRequest<retry))return;
+ if(front || !p || (w->seen && w->seen!=p) ||
+    (w->lastRequest>0 && now-w->lastRequest<retry)){
+  resetWatch(w);return;
+ }
+ if(!w->seen){w->seen=p;w->since=now;return;}
+ if(now-w->since<grace)return;
  if(!terminateApp || cardState(sender,bid)!=0 || eligible(bid,&front)!=p){
   resetWatch(w);return;
  }
- w->attempted=p;w->lastRequest=now;
+ w->lastRequest=now;resetWatch(w);
  terminateApp(bid,5,false,@"AfterClose: dismissed application");
  NSLog(@"[AfterClose] Requested termination of %@ (%d)",bid,p);
 }

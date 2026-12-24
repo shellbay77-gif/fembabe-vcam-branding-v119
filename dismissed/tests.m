@@ -43,21 +43,29 @@ int main(void){@autoreleasepool{
   bid=targets[i];visible=true;
   [m removeAppLayouts:@[m]];assert(!watches[i].armed);
   visible=false;unknown=true;[m removeAppLayouts:@[m]];assert(!watches[i].armed);
-  unknown=false;running=false;[m removeAppLayouts:@[m]];assert(watches[i].armed);
-  running=true;double t=NSProcessInfo.processInfo.systemUptime;
-  checkWatch(m,i,t);checkWatch(m,i,t+14);assert(requests==i*2);
-  audio=true;checkWatch(m,i,t+16);audio=false;
-  checkWatch(m,i,t+18);work=true;checkWatch(m,i,t+35);work=false;
-  checkWatch(m,i,t+36);pidValue++;
-  checkWatch(m,i,t+52);assert(requests==i*2);
-  checkWatch(m,i,t+67);assert(requests==i*2+1);
-  checkWatch(m,i,t+200);assert(requests==i*2+1);
-  pidValue++;checkWatch(m,i,t+201);checkWatch(m,i,t+216);
-  assert(requests==i*2+2);
-  pidValue++;checkWatch(m,i,t+217);checkWatch(m,i,t+235);assert(requests==i*2+2);
-  front=true;checkWatch(m,i,t+236);assert(!watches[i].armed);front=false;
-  [m removeAppLayouts:@[m]];visible=true;checkWatch(m,i,t+400);assert(!watches[i].armed);
+  unknown=false;running=false;[m removeAppLayouts:@[m]];assert(!watches[i].armed);
+  running=true;
+  for(int scenario=0;scenario<8;scenario++){
+   [m removeAppLayouts:@[m]];assert(watches[i].armed);
+   double t=watches[i].since;
+   checkWatch(m,i,t+14);assert(watches[i].armed && requests==i);
+   switch(scenario){
+    case 0:audio=true;break;
+    case 1:work=true;break;
+    case 2:pidValue++;break;
+    case 3:front=true;break;
+    case 4:visible=true;break;
+    case 5:running=false;break;
+    case 6:break; // overdue timer
+    case 7:break; // eligible
+   }
+   checkWatch(m,i,t+(scenario==6?26:15));
+   assert(!watches[i].armed && requests==i+(scenario==7));
+   audio=work=front=visible=false;running=true;
+  }
+  pidValue++;checkWatch(m,i,watches[i].lastRequest+200);
+  [m removeAppLayouts:@[m]];assert(!watches[i].armed && requests==i+1);
  }
- assert(originalCalls==17 && requests==8);
- puts("PASS 4 targets, exception list, original callback, protected apps, hidden/unknown cards, grace, audio, activity, foreground, PID changes and retry caps");
+ assert(originalCalls==49 && requests==4);
+ puts("PASS four targets, exceptions, original callback, absent process, activity, PID changes, reopen, expiry, grace, cooldown and timer disarm");
 }}
