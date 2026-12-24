@@ -101,7 +101,10 @@ static UIImage *headerHeart(void){
   image=[[r imageWithActions:^(UIGraphicsImageRendererContext *context){[@"🤍" drawInRect:CGRectMake(0,0,24,24) withAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:21]}];}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
  });return image;
 }
+#include "FBCPUMeter.h"
 @interface FemBabeAvatarView : UIView
+@property(nonatomic,strong) UILabel *cpuBadge;
+@property(nonatomic) NSInteger cpuValue;
 @end
 @implementation FemBabeAvatarView
 - (void)layoutSubviews{
@@ -112,8 +115,60 @@ static UIImage *headerHeart(void){
  CGRect frame=CGRectMake((bounds.size.width-side)/2,(bounds.size.height-side)/2,side,side);
  if(!CGRectEqualToRect(self.frame,frame))self.frame=frame;
  self.layer.cornerRadius=side/2;self.layer.masksToBounds=YES;
+ self.cpuBadge.frame=CGRectMake(side*.08,side*.52,side*.84,side*.31);
 }
 @end
+// The readiness queue owns the previous tick sample. UIKit stays on main.
+static void fbMeterTick(dispatch_queue_t q){
+ static atomic_bool pending;
+ if(atomic_exchange(&pending,true))return;
+ dispatch_async(dispatch_get_main_queue(),^{
+  UIView *v=[seenFloatingButton viewWithTag:0x46424156];
+  if(![v isKindOfClass:FemBabeAvatarView.class] || !v.window || v.bounds.size.width<30){
+   atomic_store(&pending,false);return;
+  }
+  for(UIView *p=v;p;p=p.superview)if(p.hidden||p.alpha<.01){
+   atomic_store(&pending,false);return;
+  }
+  __weak FemBabeAvatarView *weakAvatar=(id)v;
+  dispatch_async(q,^{
+   static host_cpu_load_info_data_t prev;
+   static uint64_t last;
+   uint64_t now=clock_gettime_nsec_np(CLOCK_MONOTONIC);
+   host_cpu_load_info_data_t sample={0};
+   int value=-1;
+   if(fbReadLoad(&sample)){
+    if(last && now-last<2500000000ULL)value=fbBusyPercent(prev,sample);
+    prev=sample;last=now;
+   }else last=0;
+   dispatch_async(dispatch_get_main_queue(),^{
+    atomic_store(&pending,false);
+    FemBabeAvatarView *avatar=weakAvatar;
+    if(!avatar.window)return;
+    if(value<0){avatar.cpuBadge.hidden=YES;return;}
+    if(avatar.cpuBadge && !avatar.cpuBadge.hidden && avatar.cpuValue==value)return;
+    if(!avatar.cpuBadge){
+     UILabel *label=[UILabel new];
+     label.userInteractionEnabled=NO;
+     label.textAlignment=NSTextAlignmentCenter;
+     label.font=[UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightBold];
+     label.adjustsFontSizeToFitWidth=YES;label.minimumScaleFactor=.55;
+     label.backgroundColor=[UIColor colorWithWhite:.035 alpha:.88];
+     label.layer.cornerRadius=4;label.clipsToBounds=YES;
+     label.accessibilityLabel=@"Device CPU usage";
+     avatar.cpuBadge=label;[avatar addSubview:label];[avatar setNeedsLayout];
+    }
+    UILabel *label=avatar.cpuBadge;
+    avatar.cpuValue=value;label.hidden=NO;
+    label.text=[NSString stringWithFormat:@"%d%%",value];
+    int band=fbLoadBand(value);
+    label.textColor=band==2?[UIColor colorWithRed:1 green:.38 blue:.38 alpha:1]:
+     band==1?[UIColor colorWithRed:1 green:.77 blue:.22 alpha:1]:
+     [UIColor colorWithRed:.35 green:1 blue:.55 alpha:1];
+   });
+  });
+ });
+}
 static void avatarButton(UIButton *button){
  seenFloatingButton=button;
  UIImage *image=avatarImage();if(!image)return;
@@ -2017,6 +2072,7 @@ static void startReadinessPublisher(void){
  timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,q);
  dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,15*(int64_t)NSEC_PER_SEC),NSEC_PER_SEC,100*NSEC_PER_MSEC);   // not during SpringBoard start-up
  dispatch_source_set_event_handler(timer,^{
+  fbMeterTick(q);
   if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
   BOOL ready=NO;
   @try{

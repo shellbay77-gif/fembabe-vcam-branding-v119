@@ -9,6 +9,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - run: xcrun clang v4-onekey/cpu_test.c -o cpu_test && ./cpu_test
       - run: |
           xcrun clang -fobjc-arc -framework Foundation -framework ImageIO -framework CoreGraphics v4-onekey/photo_test.m -o photo_test
           python3 -m venv "$RUNNER_TEMP/fixture"
