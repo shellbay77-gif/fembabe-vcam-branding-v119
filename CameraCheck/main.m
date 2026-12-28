@@ -104,7 +104,7 @@ __attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap
  if(taking||![self ready])return;
  taking=YES;snap.enabled=NO;status.text=@"Capturing";
  AVCapturePhotoSettings *settings=[AVCapturePhotoSettings photoSettings];
- CGRect r=[preview metadataOutputRectConvertedFromLayerRect:preview.bounds];
+ CGRect r=[preview metadataOutputRectOfInterestForRect:preview.bounds];
  record(@{@"event":@"request",@"id":@(settings.uniqueID),@"ms":@(nowMs()),@"frames":@(atomic_load(&frames)),@"w":@(atomic_load(&width)),@"h":@(atomic_load(&height)),@"cameraZoom":@(device.videoZoomFactor),@"previewRect":@[@(r.origin.x),@(r.origin.y),@(r.size.width),@(r.size.height)],@"orientation":@(preview.connection.videoOrientation)});
  [photos capturePhotoWithSettings:settings delegate:self];
 }
@@ -135,3 +135,4 @@ __attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap
 }
 @end
 int main(int argc,char **argv){@autoreleasepool{events=[NSMutableArray array];return UIApplicationMain(argc,argv,nil,NSStringFromClass(App.class));}}
+
