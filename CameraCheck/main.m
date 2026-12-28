@@ -30,6 +30,7 @@ static void record(NSDictionary *row){
  BOOL taking;
  unsigned long long last,changed;
  int live;
+ double failedUntil;
 }
 -(void)viewDidLoad{
  [super viewDidLoad];
@@ -57,7 +58,7 @@ static void record(NSDictionary *row){
 }
 -(void)setup{
  status.text=@"Camera configuration failed";
- session=[AVCaptureSession new];session.sessionPreset=AVCaptureSessionPresetPhoto;
+ session=[AVCaptureSession new];session.sessionPreset=AVCaptureSessionPresetHigh;
  device=[AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront];
  AVCaptureDeviceInput *input=device?[AVCaptureDeviceInput deviceInputWithDevice:device error:nil]:nil;
  if(!input||![session canAddInput:input])return;
@@ -90,7 +91,7 @@ static void record(NSDictionary *row){
 -(void)refresh:(NSTimer*)t{
  unsigned long long f=atomic_load(&frames);
  if(f>last){live=MIN(3,live+1);last=f;changed=nowMs();}else if(nowMs()-changed>=750)live=0;
- if(!result.hidden||taking)return;
+ if(!result.hidden||taking||CACurrentMediaTime()<failedUntil)return;
  snap.enabled=[self ready];status.text=snap.enabled?@"Ready â€¢ local capture":@"Waiting for camera";
 }
 -(void)shareLog{
@@ -104,12 +105,18 @@ static void record(NSDictionary *row){
  if(taking||![self ready])return;
  taking=YES;snap.enabled=NO;status.text=@"Capturing";
  @try{
- AVCapturePhotoSettings *settings=[AVCapturePhotoSettings photoSettings];
+ AVCapturePhotoSettings *settings=[photos.availablePhotoCodecTypes containsObject:AVVideoCodecTypeJPEG] ?
+  [AVCapturePhotoSettings photoSettingsWithFormat:@{AVVideoCodecKey:AVVideoCodecTypeJPEG}] : [AVCapturePhotoSettings photoSettings];
+ settings.photoQualityPrioritization=MIN(settings.photoQualityPrioritization,photos.maxPhotoQualityPrioritization);
+ if([photos.supportedFlashModes containsObject:@(AVCaptureFlashModeOff)])settings.flashMode=AVCaptureFlashModeOff;
+ CMVideoDimensions maximum=photos.maxPhotoDimensions;
+ if(maximum.width>0 && maximum.height>0)settings.maxPhotoDimensions=maximum;
  CGRect r=[preview metadataOutputRectOfInterestForRect:preview.bounds];
  record(@{@"event":@"request",@"id":@(settings.uniqueID),@"ms":@(nowMs()),@"frames":@(atomic_load(&frames)),@"w":@(atomic_load(&width)),@"h":@(atomic_load(&height)),@"cameraZoom":@(device.videoZoomFactor),@"previewRect":@[@(r.origin.x),@(r.origin.y),@(r.size.width),@(r.size.height)],@"orientation":@(preview.connection.videoOrientation)});
  [photos capturePhotoWithSettings:settings delegate:self];
  }@catch(NSException *e){
-  record(@{@"event":@"exception",@"name":e.name,@"ms":@(nowMs())});taking=NO;
+  record(@{@"event":@"exception",@"name":e.name,@"reason":e.reason?:@"unknown",@"ms":@(nowMs())});
+  taking=NO;failedUntil=CACurrentMediaTime()+3;status.text=@"Capture rejected • reason saved in log";
  }
 }
 -(void)photoOutput:(AVCapturePhotoOutput*)o willCapturePhotoForResolvedSettings:(AVCaptureResolvedPhotoSettings*)s{
