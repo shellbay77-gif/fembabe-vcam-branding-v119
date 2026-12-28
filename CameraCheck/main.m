@@ -58,7 +58,12 @@ static void record(NSDictionary *row){
 }
 -(void)setup{
  status.text=@"Camera configuration failed";
- session=[AVCaptureSession new];session.sessionPreset=AVCaptureSessionPresetHigh;
+ if(![self respondsToSelector:@selector(captureOutput:willCapturePhotoForResolvedSettings:)] ||
+    ![self respondsToSelector:@selector(captureOutput:didFinishProcessingPhoto:error:)] ||
+    ![self respondsToSelector:@selector(captureOutput:didFinishCaptureForResolvedSettings:error:)]){
+  status.text=@"Photo callbacks unavailable";return;
+ }
+ session=[AVCaptureSession new];session.sessionPreset=AVCaptureSessionPresetPhoto;
  device=[AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront];
  AVCaptureDeviceInput *input=device?[AVCaptureDeviceInput deviceInputWithDevice:device error:nil]:nil;
  if(!input||![session canAddInput:input])return;
@@ -119,10 +124,10 @@ static void record(NSDictionary *row){
   taking=NO;failedUntil=CACurrentMediaTime()+3;status.text=@"Capture rejected • reason saved in log";
  }
 }
--(void)photoOutput:(AVCapturePhotoOutput*)o willCapturePhotoForResolvedSettings:(AVCaptureResolvedPhotoSettings*)s{
+-(void)captureOutput:(AVCapturePhotoOutput*)o willCapturePhotoForResolvedSettings:(AVCaptureResolvedPhotoSettings*)s{
  record(@{@"event":@"shutter",@"id":@(s.uniqueID),@"ms":@(nowMs()),@"frames":@(atomic_load(&frames))});
 }
--(void)photoOutput:(AVCapturePhotoOutput*)o didFinishProcessingPhoto:(AVCapturePhoto*)p error:(NSError*)e{
+-(void)captureOutput:(AVCapturePhotoOutput*)o didFinishProcessingPhoto:(AVCapturePhoto*)p error:(NSError*)e{
  NSData *photo=nil; @try{if(!e)photo=p.fileDataRepresentation;}@catch(NSException *ex){record(@{@"event":@"processingError",@"name":ex.name});}
  UIImage *img=photo?[UIImage imageWithData:photo]:nil;
  record(@{@"event":@"result",@"id":@(p.resolvedSettings.uniqueID),@"ms":@(nowMs()),@"w":@(img?CGImageGetWidth(img.CGImage):0),@"h":@(img?CGImageGetHeight(img.CGImage):0),@"imageOrientation":@(img.imageOrientation),@"error":@(e.code)});
@@ -131,7 +136,7 @@ static void record(NSDictionary *row){
   if(img){self->status.text=@"Captured â€¢ photo stays on this screen";[self->snap setTitle:@"Retake" forState:UIControlStateNormal];self->snap.enabled=YES;}
  });
 }
--(void)photoOutput:(AVCapturePhotoOutput*)o didFinishCaptureForResolvedSettings:(AVCaptureResolvedPhotoSettings*)s error:(NSError*)e{
+-(void)captureOutput:(AVCapturePhotoOutput*)o didFinishCaptureForResolvedSettings:(AVCaptureResolvedPhotoSettings*)s error:(NSError*)e{
  record(@{@"event":@"finish",@"id":@(s.uniqueID),@"ms":@(nowMs()),@"error":@(e.code)});
  if(e)dispatch_async(dispatch_get_main_queue(),^{self->taking=NO;});
 }

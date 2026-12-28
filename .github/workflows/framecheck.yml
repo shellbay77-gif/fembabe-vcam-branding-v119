@@ -14,6 +14,11 @@ jobs:
           plutil -lint CameraCheck/Info.plist
           cp CameraCheck/Info.plist Payload/FrameCheck.app/
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -Wl,-export_dynamic CameraCheck/main.m -framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework CoreGraphics -o Payload/FrameCheck.app/FrameCheck
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          for method in willCapturePhotoForResolvedSettings didFinishProcessingPhoto didFinishCaptureForResolvedSettings; do
+            grep -E "captureOutput:.*AVCapturePhotoOutput.* $method:" "$sdk/System/Library/Frameworks/AVFoundation.framework/Headers/AVCapturePhotoOutput.h"
+            nm Payload/FrameCheck.app/FrameCheck | grep "CheckVC captureOutput:$method:"
+          done
           plutil -lint Payload/FrameCheck.app/Info.plist
           codesign --force -s - Payload/FrameCheck.app
           codesign --verify Payload/FrameCheck.app
