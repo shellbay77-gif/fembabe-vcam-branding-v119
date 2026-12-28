@@ -284,11 +284,25 @@ static void FBStartRunning(id self, SEL _cmd) {
     FBTrackSession(self);
 }
 
+// Stealth gate. SteadyFPS swizzles AVFoundation (AVCaptureSession/AVCaptureVideoPreviewLayer) and takes
+// lockForConfiguration to force activeVideoMaxFrameDuration on the real camera device - both are in-process
+// signals an identity verifier (e.g. Sumsub's device check) can read. Default OFF so the dylib installs NO
+// hooks and touches no device; it stays loaded (package/license integrity unaffected) but is inert. Set the
+// Darwin notify state com.fembabe.steadyfps.enable to 1 to turn the in-app FPS hold back on.
+static BOOL FBSteadyFPSEnabled(void) {
+    int t = -1;
+    if (notify_register_check("com.fembabe.steadyfps.enable", &t) != NOTIFY_STATUS_OK) return NO;
+    uint64_t s = 0;
+    if (notify_get_state(t, &s) != NOTIFY_STATUS_OK) return NO;
+    return s == 1;
+}
+
 __attribute__((constructor)) static void FBSteadyFPSInit(void) {
     @autoreleasepool {
         NSBundle *bundle = NSBundle.mainBundle;
         if (![bundle.bundlePath hasSuffix:@".app"]) return;                       // apps only, no daemons
         if ([bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
+        if (!FBSteadyFPSEnabled()) return;                                        // stealth: inert unless re-enabled
         Class sessionClass = NSClassFromString(@"AVCaptureSession");
         if (!sessionClass) return;
         Method method = class_getInstanceMethod(sessionClass, @selector(startRunning));
