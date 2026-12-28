@@ -14,7 +14,7 @@ jobs:
           plutil -lint CameraCheck/Info.plist
           cp CameraCheck/Info.plist Payload/FrameCheck.app/
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -O2 -Wl,-export_dynamic CameraCheck/main.m -framework UIKit -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework QuartzCore -framework CoreGraphics -o Payload/FrameCheck.app/FrameCheck
-          nm -gU Payload/FrameCheck.app/FrameCheck | grep _FrameCheckPoll
+          plutil -lint Payload/FrameCheck.app/Info.plist
           codesign --force -s - Payload/FrameCheck.app
           codesign --verify Payload/FrameCheck.app
           zip -qr FrameCheck.ipa Payload

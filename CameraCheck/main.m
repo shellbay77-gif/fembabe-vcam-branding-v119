@@ -2,27 +2,19 @@
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <stdatomic.h>
-static NSMutableArray *events;
-static _Atomic unsigned long long frames,heartbeat;
+static _Atomic unsigned long long frames;
 static _Atomic int width,height;
 static unsigned long long nowMs(void){return (unsigned long long)(CACurrentMediaTime()*1000);}
-static void record(NSDictionary *row){
- @synchronized(events){ [events addObject:row]; }
+static NSURL *logURL(void){
+ return [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject URLByAppendingPathComponent:@"FrameCheck.json"];
 }
-// Only exposes the demo's measurements. No image bytes or user identifiers.
-__attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap,int cursor){
- @autoreleasepool{
-  if(!events||!out||cursor<0)return -1;
-  NSArray *delta;
-  @synchronized(events){
-   if(cursor>events.count)return -1;
-   delta=[events subarrayWithRange:NSMakeRange(cursor,events.count-cursor)];
-  }
-  NSData *blob=[NSJSONSerialization dataWithJSONObject:@{@"rows":delta,@"frames":@(atomic_load(&frames)),@"ms":@(nowMs())} options:0 error:nil];
-  if(!blob.length || blob.length>=cap)return -1;
-  memcpy(out,blob.bytes,blob.length);
-  atomic_store(&heartbeat,nowMs());
-  return (int)blob.length;
+static NSMutableArray *events;
+static void record(NSDictionary *row){
+ @synchronized(events){
+  [events addObject:row];
+  if(events.count>100)[events removeObjectAtIndex:0];
+  NSData *data=[NSJSONSerialization dataWithJSONObject:events options:0 error:nil];
+  [data writeToURL:logURL() atomically:YES];
  }
 }
 @interface CheckVC:UIViewController<AVCaptureVideoDataOutputSampleBufferDelegate,AVCapturePhotoCaptureDelegate>
@@ -33,7 +25,7 @@ __attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap
  AVCaptureVideoPreviewLayer *preview;
  AVCaptureDevice *device;
  UILabel *status;
- UIButton *snap;
+ UIButton *snap,*share;
  UIImageView *result;
  BOOL taking;
  unsigned long long last,changed;
@@ -49,6 +41,8 @@ __attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap
  [self.view addSubview:result];
  snap=[UIButton buttonWithType:UIButtonTypeSystem];[snap setTitle:@"Take photo" forState:UIControlStateNormal];snap.enabled=NO;
  [snap addTarget:self action:@selector(shoot) forControlEvents:UIControlEventTouchUpInside];[self.view addSubview:snap];
+ share=[UIButton buttonWithType:UIButtonTypeSystem];[share setTitle:@"Share log" forState:UIControlStateNormal];
+ [share addTarget:self action:@selector(shareLog) forControlEvents:UIControlEventTouchUpInside];[self.view addSubview:share];
  [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL yes){
   dispatch_async(dispatch_get_main_queue(),^{if(yes)[self setup];else self->status.text=@"Camera access denied";});
  }];
@@ -59,7 +53,7 @@ __attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap
  CGFloat h=MIN(w*4/3,b.size.height-y-self.view.safeAreaInsets.bottom-76);
  CGRect box=CGRectMake((w-h*.75)/2,y,h*.75,h);
  preview.frame=box; result.frame=box;
- status.frame=CGRectMake(8,y-43,w-16,42);snap.frame=CGRectMake(0,y+h,w,64);
+ status.frame=CGRectMake(8,y-43,w-16,42);snap.frame=CGRectMake(0,y+h,w*.6,64);share.frame=CGRectMake(w*.6,y+h,w*.4,64);
 }
 -(void)setup{
  status.text=@"Camera configuration failed";
@@ -82,7 +76,7 @@ __attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap
   if(c.isVideoOrientationSupported)c.videoOrientation=AVCaptureVideoOrientationPortrait;
   if(c.isVideoMirroringSupported){c.automaticallyAdjustsVideoMirroring=NO;c.videoMirrored=NO;}
  }
- [self.view setNeedsLayout];status.text=@"Waiting for trace";
+ [self.view setNeedsLayout];status.text=@"Starting camera";
  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{[self->session startRunning];});
  [NSTimer scheduledTimerWithTimeInterval:.25 target:self selector:@selector(refresh:) userInfo:nil repeats:YES];
 }
@@ -91,28 +85,38 @@ __attribute__((used,visibility("default"))) int FrameCheckPoll(char *out,int cap
  atomic_store(&width,(int)CVPixelBufferGetWidth(pb));atomic_store(&height,(int)CVPixelBufferGetHeight(pb));atomic_fetch_add(&frames,1);
 }
 -(BOOL)ready{
- return live>=2 && nowMs()-changed<750 && nowMs()-atomic_load(&heartbeat)<1500 && session.running && [photos connectionWithMediaType:AVMediaTypeVideo].active;
+ return live>=2 && nowMs()-changed<750 && session.running && [photos connectionWithMediaType:AVMediaTypeVideo].active;
 }
 -(void)refresh:(NSTimer*)t{
  unsigned long long f=atomic_load(&frames);
  if(f>last){live=MIN(3,live+1);last=f;changed=nowMs();}else if(nowMs()-changed>=750)live=0;
  if(!result.hidden||taking)return;
- snap.enabled=[self ready];status.text=snap.enabled?@"Ready • live preview and trace":@"Waiting for live preview and trace";
+ snap.enabled=[self ready];status.text=snap.enabled?@"Ready • local capture":@"Waiting for camera";
+}
+-(void)shareLog{
+ if(taking||![[NSFileManager defaultManager] fileExistsAtPath:logURL().path])return;
+ UIActivityViewController *vc=[[UIActivityViewController alloc]initWithActivityItems:@[logURL()] applicationActivities:nil];
+ vc.popoverPresentationController.sourceView=share;
+ [self presentViewController:vc animated:YES completion:nil];
 }
 -(void)shoot{
  if(!result.hidden){result.image=nil;result.hidden=YES;[snap setTitle:@"Take photo" forState:UIControlStateNormal];[self refresh:nil];return;}
  if(taking||![self ready])return;
  taking=YES;snap.enabled=NO;status.text=@"Capturing";
+ @try{
  AVCapturePhotoSettings *settings=[AVCapturePhotoSettings photoSettings];
  CGRect r=[preview metadataOutputRectOfInterestForRect:preview.bounds];
  record(@{@"event":@"request",@"id":@(settings.uniqueID),@"ms":@(nowMs()),@"frames":@(atomic_load(&frames)),@"w":@(atomic_load(&width)),@"h":@(atomic_load(&height)),@"cameraZoom":@(device.videoZoomFactor),@"previewRect":@[@(r.origin.x),@(r.origin.y),@(r.size.width),@(r.size.height)],@"orientation":@(preview.connection.videoOrientation)});
  [photos capturePhotoWithSettings:settings delegate:self];
+ }@catch(NSException *e){
+  record(@{@"event":@"exception",@"name":e.name,@"ms":@(nowMs())});taking=NO;
+ }
 }
 -(void)photoOutput:(AVCapturePhotoOutput*)o willCapturePhotoForResolvedSettings:(AVCaptureResolvedPhotoSettings*)s{
  record(@{@"event":@"shutter",@"id":@(s.uniqueID),@"ms":@(nowMs()),@"frames":@(atomic_load(&frames))});
 }
 -(void)photoOutput:(AVCapturePhotoOutput*)o didFinishProcessingPhoto:(AVCapturePhoto*)p error:(NSError*)e{
- NSData *photo=e?nil:p.fileDataRepresentation;
+ NSData *photo=nil; @try{if(!e)photo=p.fileDataRepresentation;}@catch(NSException *ex){record(@{@"event":@"processingError",@"name":ex.name});}
  UIImage *img=photo?[UIImage imageWithData:photo]:nil;
  record(@{@"event":@"result",@"id":@(p.resolvedSettings.uniqueID),@"ms":@(nowMs()),@"w":@(img?CGImageGetWidth(img.CGImage):0),@"h":@(img?CGImageGetHeight(img.CGImage):0),@"imageOrientation":@(img.imageOrientation),@"error":@(e.code)});
  dispatch_async(dispatch_get_main_queue(),^{
