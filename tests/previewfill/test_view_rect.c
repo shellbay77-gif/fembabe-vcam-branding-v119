@@ -66,6 +66,36 @@ int main(void) {
     assert(near(pw.u1 - pw.u0, 0.5) && near(pw.v1 - pw.v0, 0.5) && near(pw.u0, 0.25));
     pw = fb_prezoom_window(2 * s, 1, 0, s, 1);                              /* full pan: visible part reaches the left edge */
     assert(near((pw.u0 + pw.u1) / 2 - 0.5 / (2 * s), 0));
-    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose, rotation, split zoom.");
+    /* ---- rotated zoomed shutter crop (the gallery rotate+zoom fix) ----
+       The shutter is served the unrotated full-res source; the published region is
+       fb_region_from_display(fb_prezoom_region(z,px,py), rot) in that source's axes, and the crop is cut at 1/aspect
+       because the camera turns the cut a quarter turn (w/h swap) so it ends photo-shaped. Source 3024x4032 (3:4),
+       output photo aspect 0.75 (3:4). */
+    double A = 0.75, invA = 1.0 / A;
+    /* rotation 0, 2x centred: unchanged from the original 2x case -> middle-half crop at aspect A */
+    r = fb_region_from_display(fb_prezoom_region(2, 0, 0), 0);
+    assert(fb_view_photo_crop(r, 3024, 4032, A, &x, &y, &w, &h));
+    assert(fabs(w - 1512) <= 2 && fabs(h - 2016) <= 2);
+    /* rotation 90, 2x centred: region still the middle half; cut at 1/aspect so after the quarter turn it is 3:4.
+       The crop is the tallest-or-widest 1/A (=4:3) rect inside the middle-half region of a 3:4 source. */
+    r = fb_region_from_display(fb_prezoom_region(2, 0, 0), 90);
+    assert(near(r.u0, 0.25) && near(r.u1, 0.75) && near(r.v0, 0.25) && near(r.v1, 0.75));
+    assert(fb_view_photo_crop(r, 3024, 4032, invA, &x, &y, &w, &h));
+    /* region is 1512x2016 px; a 4:3 rect inside it is limited by width: w=1512, h=1512/invA=1134, centred */
+    assert(fabs(w - 1512) <= 2 && fabs(h - 1134) <= 2);
+    assert(fabs((x + w / 2) - 1512) <= 2 && fabs((y + h / 2) - 2016) <= 2);
+    /* 90 and 270 give the same centred crop shape */
+    { double x2, y2, w2, h2; r = fb_region_from_display(fb_prezoom_region(2, 0, 0), 270);
+      assert(fb_view_photo_crop(r, 3024, 4032, invA, &x2, &y2, &w2, &h2));
+      assert(fabs(w2 - w) <= 2 && fabs(h2 - h) <= 2); }
+    /* rotation 90, 1x (no zoom): region is the whole source -> no real zoom -> NULL (keeps the served-whole path) */
+    r = fb_region_from_display(fb_prezoom_region(1, 0, 0), 90);
+    assert(!fb_view_photo_crop(r, 3024, 4032, invA, &x, &y, &w, &h));
+    /* rotation 90, zoomed + panned: crop stays inside the source and is a real zoom (not the whole frame) */
+    r = fb_region_from_display(fb_prezoom_region(3.0, 0.4, -0.2), 90);
+    assert(fb_view_photo_crop(r, 3024, 4032, invA, &x, &y, &w, &h));
+    assert(x >= -0.5 && y >= -0.5 && x + w <= 3024 + 0.5 && y + h <= 4032 + 0.5);
+    assert(w < 3024 * 0.98 || h < 4032 / invA * 0.98);
+    puts("PASS: view rect visible region, photo crop, pack/unpack, pan, mirror, zoom-out fallback, crop-first region, compose, rotation, split zoom, rotated zoomed crop.");
     return 0;
 }

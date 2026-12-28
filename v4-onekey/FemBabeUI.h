@@ -1191,20 +1191,36 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
 // Region of the original shown in the last frame sent to the camera, when that frame was pre-zoomed (see the
 // crop-first section below); 0 = the last frame was not pre-zoomed. Stamp in 0.1 s uptime units.
 static _Atomic uint64_t servedPrezoomRegion,servedPrezoomAt;
-static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect){
- static int token=-1,stampToken=-1;
- if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
- if(stampToken<0&&notify_register_check(FB_VIEW_STAMP_NOTIFY,&stampToken)!=NOTIFY_STATUS_OK){stampToken=-1;return NULL;}
- uint64_t stamp=0,now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
- if(notify_get_state(stampToken,&stamp)!=NOTIFY_STATUS_OK||!stamp||now<stamp||now-stamp>FB_VIEW_MAX_AGE)return NULL;   // no live preview just now
- uint64_t state=0;FBViewRect r;
- if(notify_get_state(token,&state)!=NOTIFY_STATUS_OK||!fb_view_unpack(state,&r))return NULL;
- // The preview frame may itself be a pre-zoomed region of the original: compose, but only with a fresh record of
- // what was actually sent (never stale metadata).
- FBViewRect outer;uint64_t pz=atomic_load(&servedPrezoomRegion),pzAt=atomic_load(&servedPrezoomAt);
- if(pz&&pzAt&&now>=pzAt&&now-pzAt<=10&&fb_view_unpack(pz,&outer))r=fb_view_compose(outer,r);
+// rot = gallery rotation (0/90/180/270). rot 0 is the original path, unchanged. A rotated source is served to the
+// shutter unrotated (the camera rotates it), so the cut is made in the unrotated source's axes.
+static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect,int rot){
+ uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
+ FBViewRect r,outer;uint64_t pz=atomic_load(&servedPrezoomRegion),pzAt=atomic_load(&servedPrezoomAt);
+ // A fresh record of the pre-zoomed region actually sent (never stale metadata).
+ BOOL freshPrezoom=pz&&pzAt&&now>=pzAt&&now-pzAt<=10&&fb_view_unpack(pz,&outer);
+ if(rot){
+  // Rotated: the live preview's own region (FB_VIEW_NOTIFY) is measured in the displayed, rotated frame, so it is not
+  // a region of the unrotated source served here. The pre-zoom region is: it is exactly what prezoomImage baked into
+  // the frame on screen, already mapped back to the unrotated source (fb_region_from_display). No fresh one -> NULL,
+  // so an unzoomed rotated photo keeps its normal path.
+  if(!freshPrezoom)return NULL;
+  r=outer;
+ }else{
+  static int token=-1,stampToken=-1;
+  if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
+  if(stampToken<0&&notify_register_check(FB_VIEW_STAMP_NOTIFY,&stampToken)!=NOTIFY_STATUS_OK){stampToken=-1;return NULL;}
+  uint64_t stamp=0;
+  if(notify_get_state(stampToken,&stamp)!=NOTIFY_STATUS_OK||!stamp||now<stamp||now-stamp>FB_VIEW_MAX_AGE)return NULL;   // no live preview just now
+  uint64_t state=0;
+  if(notify_get_state(token,&state)!=NOTIFY_STATUS_OK||!fb_view_unpack(state,&r))return NULL;
+  // The preview frame may itself be a pre-zoomed region of the original: compose.
+  if(freshPrezoom)r=fb_view_compose(outer,r);
+ }
+ // 90/270: the camera turns this cut a quarter turn (width and height swap), so cut it in the swapped shape and it
+ // comes out exactly photo-shaped after the turn.
+ double cropAspect=(rot==90||rot==270)?1.0/aspect:aspect;
  double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src),x,y,w,h;
- if(!fb_view_photo_crop(r,W,H,aspect,&x,&y,&w,&h))return NULL;
+ if(!fb_view_photo_crop(r,W,H,cropAspect,&x,&y,&w,&h))return NULL;
  CVPixelBufferRef dst=NULL;
  NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)};
  if(CVPixelBufferCreate(kCFAllocatorDefault,(size_t)w,(size_t)h,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
@@ -1409,9 +1425,12 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
   // Whatever the pixels hold now decides the header: pre-zoomed pixels always get an identity zoom/pan header
   // (even if a redraw failed), plain pixels keep the engine's transform. Never a mismatch.
   prezoomed=rec.prezoomed!=0;
-  // The shutter composition only applies to unrotated photos (rotated photos are served whole, as before).
+  // Shutter composition: the same source region prezoomImage baked into this frame, mapped from the displayed
+  // (rotated) frame back to the unrotated source, so a rotated photo keeps the zoom/pan too. For rotation 0,
+  // fb_region_from_display is the identity, so the unrotated region is exactly as before. The letterboxed split-zoom
+  // case (cameraZoom > 1) is still served whole: there the camera zooms further, so the region alone is not the view.
   if(prezoomed){
-   region=rec.rotation==0&&!(rec.cameraZoom>1)?fb_prezoom_region(rec.z,rec.px,rec.py):(FBViewRect){0,0,1,1};
+   region=!(rec.cameraZoom>1)?fb_region_from_display(fb_prezoom_region(rec.z,rec.px,rec.py),rec.rotation):(FBViewRect){0,0,1,1};
    overrideCameraZoom=rec.cameraZoom>1?rec.cameraZoom:1;
   }
  }
@@ -1524,13 +1543,21 @@ static void installCropFirstPreview(const void *avsBase){
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static ServePhotoFn origServePhoto;
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
- int r=src?galleryRotation():0;
- // 90/270: served whole; FemBabeCamFix (in the camera daemons) gives the rotated picture the right canvas, and
- // the photo shows the whole rotated picture like the preview does.
+ int r=src?galleryRotation():0;   // 0..359
  double aspect=requestedPhotoAspect();
+ // Zoomed/panned photo (any quarter rotation, no flip): cut the previewed region from the full-resolution source,
+ // at the original's own pixels (no rescale). A 90/270 cut stays in the unrotated source's axes; FemBabeCamFix
+ // then rotates it and gives it the right canvas exactly as it does for the whole picture, so the photo shows the
+ // zoomed framing of the preview. NULL (no real zoom / no fresh record) -> the unchanged paths below.
+ if(src&&aspect>0&&!galleryFlipped()&&(r==0||r==90||r==180||r==270)){
+  CVPixelBufferRef zoomed=zoomedPhotoCopy(src,aspect,r);
+  if(zoomed){uint64_t result=origServePhoto(zoomed,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(zoomed);return result;}
+ }
+ // Not zoomed (or flipped): unchanged. 90/270 is served whole (FemBabeCamFix gives the rotated picture the right
+ // canvas, so the photo shows the whole rotated picture like the preview); otherwise cut to the photo's shape so
+ // there are no black bars.
  if(src&&aspect>0&&r!=90&&r!=270){
-  CVPixelBufferRef filled=(r==0&&!galleryFlipped())?zoomedPhotoCopy(src,aspect):NULL;
-  if(!filled)filled=filledCopy(src,aspect);
+  CVPixelBufferRef filled=filledCopy(src,aspect);
   if(filled){uint64_t result=origServePhoto(filled,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(filled);return result;}
  }
  return origServePhoto(src,maxDim,seq,a3,outW,outH);
