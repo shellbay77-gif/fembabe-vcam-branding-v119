@@ -302,7 +302,20 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         NSBundle *bundle = NSBundle.mainBundle;
         if (![bundle.bundlePath hasSuffix:@".app"]) return;                       // apps only, no daemons
         if ([bundle.bundleIdentifier isEqualToString:@"com.apple.springboard"]) return;
-        if (!FBSteadyFPSEnabled()) return;                                        // stealth: inert unless re-enabled
+        gLog = os_log_create("com.fembabe.steadyfps", "lock");
+        // Night mode off: stock Camera app ONLY. Swizzles CameraUI-internal classes (CAMViewfinderViewController,
+        // CAMCaptureCapabilities, ...) that exist only in com.apple.camera; it never touches AVCaptureSession or
+        // reconfigures any device, so it is invisible to every other app (including an in-browser identity verifier).
+        if ([bundle.bundleIdentifier isEqualToString:@"com.apple.camera"]) {
+            FBInstallNightModeOff();
+            if (!gNightInstalled || !gCapsInstalled || !gCommandsInstalled || !gPrefsInstalled) {
+                _dyld_register_func_for_add_image(FBImageAdded);              // as soon as CameraUI is loaded
+                dispatch_async(dispatch_get_main_queue(), ^{ FBInstallNightModeOff(); });
+            }
+        }
+        // The in-app FPS hold (AVCaptureSession/AVCaptureVideoPreviewLayer swizzle + lockForConfiguration on the real
+        // device) is the in-process signal a verifier can read; keep it OFF by default (com.fembabe.steadyfps.enable=1).
+        if (!FBSteadyFPSEnabled()) return;
         Class sessionClass = NSClassFromString(@"AVCaptureSession");
         if (!sessionClass) return;
         Method method = class_getInstanceMethod(sessionClass, @selector(startRunning));
@@ -311,7 +324,6 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         gSessions = [NSHashTable weakObjectsHashTable];
         gSaved = [NSMapTable weakToStrongObjectsMapTable];
         gRestoreAttempts = [NSMapTable weakToStrongObjectsMapTable];
-        gLog = os_log_create("com.fembabe.steadyfps", "lock");
         gOrigStartRunning = method_setImplementation(method, (IMP)FBStartRunning);
         // Only methods the class itself implements (never an inherited NSObject/CALayer method).
         Method commit = class_getInstanceMethod(sessionClass, @selector(commitConfiguration));
@@ -324,12 +336,5 @@ __attribute__((constructor)) static void FBSteadyFPSInit(void) {
         Method initSession = previewClass ? class_getInstanceMethod(previewClass, @selector(initWithSession:)) : NULL;
         if (initSession && method_getImplementation(initSession) != class_getMethodImplementation(class_getSuperclass(previewClass), @selector(initWithSession:)))
             gOrigInitPreviewSession = method_setImplementation(initSession, (IMP)FBInitPreviewSession);
-        if ([bundle.bundleIdentifier isEqualToString:@"com.apple.camera"]) {
-            FBInstallNightModeOff();
-            if (!gNightInstalled || !gCapsInstalled || !gCommandsInstalled || !gPrefsInstalled) {
-                _dyld_register_func_for_add_image(FBImageAdded);              // as soon as CameraUI is loaded
-                dispatch_async(dispatch_get_main_queue(), ^{ FBInstallNightModeOff(); });
-            }
-        }
     }
 }
