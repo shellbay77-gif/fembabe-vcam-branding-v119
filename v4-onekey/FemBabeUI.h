@@ -1191,17 +1191,10 @@ static CVPixelBufferRef filledCopy(CVPixelBufferRef src,double aspect){
 // Region of the original shown in the last frame sent to the camera, when that frame was pre-zoomed (see the
 // crop-first section below); 0 = the last frame was not pre-zoomed. Stamp in 0.1 s uptime units.
 static _Atomic uint64_t servedPrezoomRegion,servedPrezoomAt;
-// ---- ROTDIAG (temporary diagnostic; records only, decides nothing): last slot-write prezoom decision + last shutter
-// crop, written as one line per shutter to fembabe_rotdiag.txt so the rotated-zoom capture can be checked on device.
-static volatile double dgZ,dgPx,dgPy,dgCamZoom,dgRecCam,dgRecZ;
-static volatile int dgTag,dgSupported,dgWant,dgWide,dgPrezoomed,dgRot,dgRecRot,dgFrameW,dgFrameH;
-static volatile double dgCropX,dgCropY,dgCropW,dgCropH,dgSrcW,dgSrcH,dgCropAspect,dgDstAspect;
-static volatile int dgCropMade,dgCropRot,dgCropFresh;
 // rot = gallery rotation (0/90/180/270). For rot 0 this is exactly the original routine. A rotated source is served to
 // the shutter unrotated (the camera rotates it), so the cut is made in the unrotated source's axes.
 static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect,int rot){
  static int token=-1,stampToken=-1;
- dgCropMade=0;dgCropRot=rot;dgCropFresh=0;dgSrcW=CVPixelBufferGetWidth(src);dgSrcH=CVPixelBufferGetHeight(src);
  if(token<0&&notify_register_check(FB_VIEW_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return NULL;}
  if(stampToken<0&&notify_register_check(FB_VIEW_STAMP_NOTIFY,&stampToken)!=NOTIFY_STATUS_OK){stampToken=-1;return NULL;}
  uint64_t stamp=0,now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
@@ -1215,14 +1208,12 @@ static CVPixelBufferRef zoomedPhotoCopy(CVPixelBufferRef src,double aspect,int r
  // The preview frame may itself be a pre-zoomed region of the original: compose, but only with a fresh record of
  // what was actually sent (never stale metadata). Both regions are now in the unrotated axes.
  FBViewRect outer;uint64_t pz=atomic_load(&servedPrezoomRegion),pzAt=atomic_load(&servedPrezoomAt);
- if(pz&&pzAt&&now>=pzAt&&now-pzAt<=10&&fb_view_unpack(pz,&outer)){r=fb_view_compose(outer,r);dgCropFresh=1;}
+ if(pz&&pzAt&&now>=pzAt&&now-pzAt<=10&&fb_view_unpack(pz,&outer))r=fb_view_compose(outer,r);
  // 90/270: the camera turns this cut a quarter turn (width and height swap), so cut it in the swapped shape and it
  // comes out exactly photo-shaped after the turn.
  double cropAspect=(rot==90||rot==270)?1.0/aspect:aspect;
  double W=CVPixelBufferGetWidth(src),H=CVPixelBufferGetHeight(src),x,y,w,h;
- dgCropAspect=cropAspect;
  if(!fb_view_photo_crop(r,W,H,cropAspect,&x,&y,&w,&h))return NULL;
- dgCropMade=1;dgCropX=x;dgCropY=y;dgCropW=w;dgCropH=h;
  CVPixelBufferRef dst=NULL;
  NSDictionary *attrs=@{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},(id)kCVPixelBufferPixelFormatTypeKey:@(kCVPixelFormatType_32BGRA)};
  if(CVPixelBufferCreate(kCFAllocatorDefault,(size_t)w,(size_t)h,kCVPixelFormatType_32BGRA,(__bridge CFDictionaryRef)attrs,&dst)!=kCVReturnSuccess||!dst)return NULL;
@@ -1409,7 +1400,6 @@ static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,
 }
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  overrideCameraZoom=1;
- dgTag=0;
  BOOL prezoomed=NO;FBViewRect region={0,0,1,1};
  CFDataRef tag=frame?(CFDataRef)CVBufferGetAttachment(frame,kFBPrezoomTag,NULL):NULL;
  if(tag&&CFGetTypeID(tag)==CFDataGetTypeID()&&CFDataGetLength(tag)==sizeof(FBPrezoomRecord)){
@@ -1419,8 +1409,6 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
   BOOL supported=currentPrezoom(&z,&px,&py,&rot);
   double cameraZoom=1;int wide=1;
   BOOL want=supported&&prezoomPlan(frame,z,rot,&cameraZoom,&wide);
-  dgTag=1;dgSupported=supported;dgZ=z;dgPx=px;dgPy=py;dgRot=rot;dgWant=want;dgCamZoom=cameraZoom;dgWide=wide;
-  dgFrameW=(int)CVPixelBufferGetWidth(frame);dgFrameH=(int)CVPixelBufferGetHeight(frame);dgDstAspect=previewDstAspect();
   BOOL same=want==(rec.prezoomed!=0)&&(!want||(fabs(z-rec.z)<1e-6&&fabs(px-rec.px)<1e-6&&fabs(py-rec.py)<1e-6&&rot==rec.rotation&&fabs(cameraZoom-rec.cameraZoom)<1e-6));
   if(!same)markTransformTouch();
   if(!same&&source&&surfaceID(source)==rec.sourceID&&redrawStill(frame,source,z,px,py,rot,cameraZoom,wide,want)){
@@ -1430,7 +1418,6 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
   // Whatever the pixels hold now decides the header: pre-zoomed pixels always get an identity zoom/pan header
   // (even if a redraw failed), plain pixels keep the engine's transform. Never a mismatch.
   prezoomed=rec.prezoomed!=0;
-  dgPrezoomed=prezoomed;dgRecRot=rec.rotation;dgRecCam=rec.cameraZoom;dgRecZ=rec.z;
   // Shutter composition: the region of the original this frame's pixels hold.
   //  * unrotated: exactly the original rule (unchanged).
   //  * rotated: the exact window prezoomImage baked (same call, incl. the letterbox fill zoom), mapped back to the
@@ -1551,66 +1538,25 @@ static void installCropFirstPreview(const void *avsBase){
 // ---- end crop-first ----
 typedef uint64_t (*ServePhotoFn)(CVPixelBufferRef,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 static ServePhotoFn origServePhoto;
-// ROTDIAG: one line per shutter. Paths: the camera daemons' camgraph cache (readable by cameracaptured) and a plain
-// mobile cache fallback. Bounded to ~200 KB.
-static void rotDiagLog(int r,double aspect,int flipped,int servedZoomed,int servedFilled,size_t srcW,size_t srcH){
- static int vt=-1,st=-1;
- if(vt<0)notify_register_check(FB_VIEW_NOTIFY,&vt);
- if(st<0)notify_register_check(FB_VIEW_STAMP_NOTIFY,&st);
- uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull,vstate=0,stamp=0;
- if(vt>=0)notify_get_state(vt,&vstate);
- if(st>=0)notify_get_state(st,&stamp);
- FBViewRect fv={0,0,0,0},pz={0,0,0,0};
- int fvok=fb_view_unpack(vstate,&fv);
- uint64_t pzv=atomic_load(&servedPrezoomRegion),pzAt=atomic_load(&servedPrezoomAt);
- int pzok=fb_view_unpack(pzv,&pz);
- double lz=0,lpx=0,lpy=0;int lrot=-1;
- int lsup=currentPrezoom(&lz,&lpx,&lpy,&lrot);
- char line[1400];
- snprintf(line,sizeof line,
-  "SHUTTER t=%llu rot=%d aspect=%.4f flipped=%d src=%zux%zu | live: sup=%d z=%.3f px=%.3f py=%.3f rot=%d"
-  " | slot: tag=%d sup=%d want=%d prezoomed=%d z=%.3f px=%.3f py=%.3f rot=%d camZoom=%.3f wide=%d frame=%dx%d dstAsp=%.4f"
-  " recZ=%.3f recRot=%d recCam=%.3f | fbview ok=%d age=%lld [%.4f %.4f %.4f %.4f]"
-  " | prezoomReg ok=%d age=%lld [%.4f %.4f %.4f %.4f] | crop made=%d rot=%d fresh=%d cropAsp=%.4f [%.0f %.0f %.0f %.0f] of %.0fx%.0f"
-  " | served zoomed=%d filled=%d\n",
-  (unsigned long long)now,r,aspect,flipped,srcW,srcH,lsup,lz,lpx,lpy,lrot,
-  dgTag,dgSupported,dgWant,dgPrezoomed,dgZ,dgPx,dgPy,dgRot,dgCamZoom,dgWide,dgFrameW,dgFrameH,dgDstAspect,
-  dgRecZ,dgRecRot,dgRecCam,fvok,stamp?(long long)(now-stamp):-1LL,fv.u0,fv.v0,fv.u1,fv.v1,
-  pzok,pzAt?(long long)(now-pzAt):-1LL,pz.u0,pz.v0,pz.u1,pz.v1,
-  dgCropMade,dgCropRot,dgCropFresh,dgCropAspect,dgCropX,dgCropY,dgCropW,dgCropH,dgSrcW,dgSrcH,
-  servedZoomed,servedFilled);
- static const char *paths[]={"/var/mobile/Library/Caches/com.apple.cameracaptured/camgraph/fembabe_rotdiag.txt",
-                             "/var/mobile/Library/Caches/fembabe_rotdiag.txt","/var/tmp/fembabe_rotdiag.txt"};
- for(int i=0;i<3;i++){
-  FILE *f=fopen(paths[i],"a");
-  if(!f)continue;
-  fseek(f,0,SEEK_END);
-  if(ftell(f)>200000){fclose(f);f=fopen(paths[i],"w");if(!f)continue;}
-  fputs(line,f);fclose(f);
- }
-}
 static uint64_t servePhotoHook(CVPixelBufferRef src,uint64_t maxDim,uint64_t seq,uint64_t a3,uint64_t outW,uint64_t outH){
  int r=src?galleryRotation():0;   // 0..359
  double aspect=requestedPhotoAspect();
- size_t dgW=src?CVPixelBufferGetWidth(src):0,dgH=src?CVPixelBufferGetHeight(src):0;
- int dgFlip=galleryFlipped();
- dgCropMade=0;
+ int flipped=galleryFlipped();
  // Zoomed/panned photo (any quarter rotation, no flip): cut the previewed region from the full-resolution source,
  // at the original's own pixels (no rescale). A 90/270 cut stays in the unrotated source's axes; FemBabeCamFix
  // then rotates it and gives it the right canvas exactly as it does for the whole picture, so the photo shows the
  // zoomed framing of the preview. NULL (no real zoom / no fresh record) -> the unchanged paths below.
- if(src&&aspect>0&&!dgFlip&&(r==0||r==90||r==180||r==270)){
+ if(src&&aspect>0&&!flipped&&(r==0||r==90||r==180||r==270)){
   CVPixelBufferRef zoomed=zoomedPhotoCopy(src,aspect,r);
-  if(zoomed){rotDiagLog(r,aspect,dgFlip,1,0,dgW,dgH);uint64_t result=origServePhoto(zoomed,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(zoomed);return result;}
+  if(zoomed){uint64_t result=origServePhoto(zoomed,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(zoomed);return result;}
  }
  // Not zoomed (or flipped): unchanged. 90/270 is served whole (FemBabeCamFix gives the rotated picture the right
  // canvas, so the photo shows the whole rotated picture like the preview); otherwise cut to the photo's shape so
  // there are no black bars.
  if(src&&aspect>0&&r!=90&&r!=270){
   CVPixelBufferRef filled=filledCopy(src,aspect);
-  if(filled){rotDiagLog(r,aspect,dgFlip,0,1,dgW,dgH);uint64_t result=origServePhoto(filled,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(filled);return result;}
+  if(filled){uint64_t result=origServePhoto(filled,maxDim,seq,a3,outW,outH);CVPixelBufferRelease(filled);return result;}
  }
- rotDiagLog(r,aspect,dgFlip,0,0,dgW,dgH);
  return origServePhoto(src,maxDim,seq,a3,outW,outH);
 }
 static void installShutterRotationFix(const void *avsBase){
