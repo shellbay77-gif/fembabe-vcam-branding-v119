@@ -50,8 +50,12 @@ static CGColorRef pillBorderColor(UIColor *fill){
 // Draw the bubble outline as a stroked ring on TOP of the fill so it never blends with the
 // fill colour underneath (a 1-2px layer border antialiases into the fill, which turned pink
 // buttons magenta). The ring is a crisp, uniform purple on every button regardless of fill.
+// A button can pin its own ring colour (the activation screen's Activate key: baby blue); every repaint path then
+// keeps it instead of the default purple.
+static char ringColorKey;
 static void applyOutlineRing(UIButton *b,CGColorRef color,CGFloat width){
  if(b.bounds.size.width<2||b.bounds.size.height<2)return;
+ UIColor *pinned=objc_getAssociatedObject(b,&ringColorKey);if(pinned)color=pinned.CGColor;
  CAShapeLayer *ring=nil;
  for(CALayer *l in b.layer.sublayers)if([l.name isEqualToString:@"FemBabeOutlineRing"]&&[l isKindOfClass:CAShapeLayer.class]){ring=(id)l;break;}
  if(!ring){ring=[CAShapeLayer layer];ring.name=@"FemBabeOutlineRing";[b.layer addSublayer:ring];}
@@ -672,9 +676,10 @@ static void layoutActivationButtons(id owner){
   button.contentEdgeInsets=UIEdgeInsetsZero;button.titleEdgeInsets=UIEdgeInsetsZero;
   button.titleLabel.textAlignment=NSTextAlignmentCenter;
   button.titleLabel.font=[UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-  // Activate key: lime green; Open FemBabe bot: light blue; both with the light blue outline.
+  // Activate key: lime green with a baby-blue ring; Open FemBabe bot: light blue with the default ring.
   UIColor *fill=button==activate?limeButton():neutralButton();
   objc_setAssociatedObject(button,&fixedFillKey,fill,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if(button==activate)objc_setAssociatedObject(button,&ringColorKey,bubbleOutline(),OBJC_ASSOCIATION_RETAIN_NONATOMIC);
   applyButtonFill(button,fill);
   button.layer.cornerRadius=22;button.clipsToBounds=YES;applyOutlineRing(button,pillBorderColor(fill),2);
   for(CALayer *layer in button.layer.sublayers)if([layer isKindOfClass:CAGradientLayer.class]){layer.frame=button.bounds;layer.cornerRadius=22;}
