@@ -284,17 +284,16 @@ static void FBStartRunning(id self, SEL _cmd) {
     FBTrackSession(self);
 }
 
-// Stealth gate. SteadyFPS swizzles AVFoundation (AVCaptureSession/AVCaptureVideoPreviewLayer) and takes
-// lockForConfiguration to force activeVideoMaxFrameDuration on the real camera device - both are in-process
-// signals an identity verifier (e.g. Sumsub's device check) can read. Default OFF so the dylib installs NO
-// hooks and touches no device; it stays loaded (package/license integrity unaffected) but is inert. Set the
-// Darwin notify state com.fembabe.steadyfps.enable to 1 to turn the in-app FPS hold back on.
+// In-app FPS hold gate. SteadyFPS swizzles AVFoundation (AVCaptureSession/AVCaptureVideoPreviewLayer) and takes
+// lockForConfiguration to force activeVideoMaxFrameDuration - this is what fixes the first-open lag, but it is also
+// an in-process signal a verifier could read. Default ON (restores the FPS fix); set the Darwin notify state
+// com.fembabe.steadyfps.disable to 1 to turn the in-app hold OFF at runtime without a rebuild if it's ever flagged.
 static BOOL FBSteadyFPSEnabled(void) {
     int t = -1;
-    if (notify_register_check("com.fembabe.steadyfps.enable", &t) != NOTIFY_STATUS_OK) return NO;
+    if (notify_register_check("com.fembabe.steadyfps.disable", &t) != NOTIFY_STATUS_OK) return YES;
     uint64_t s = 0;
-    if (notify_get_state(t, &s) != NOTIFY_STATUS_OK) return NO;
-    return s == 1;
+    if (notify_get_state(t, &s) != NOTIFY_STATUS_OK) return YES;
+    return s != 1;
 }
 
 __attribute__((constructor)) static void FBSteadyFPSInit(void) {
