@@ -1,0 +1,18 @@
+name: Build FemBabeRealism only
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install ldid
+      - name: Compile signed arm64e camera realism pass (grain/drift/rPPG; FemBabeRealism)
+        run: |
+          xcrun --sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -dynamiclib -fobjc-arc -Wall -Wextra -Werror v4-onekey/FemBabeRealism.m -framework Foundation -framework CoreImage -framework CoreVideo -framework CoreGraphics -o FemBabeRealism.dylib
+          ldid -S FemBabeRealism.dylib
+          lipo -info FemBabeRealism.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: realism-only-arm64e
+          path: FemBabeRealism.dylib
