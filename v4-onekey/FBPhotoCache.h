@@ -210,8 +210,15 @@ static void fbLoadScoped(id obj,SEL sel,id path){
   [path isKindOfClass:NSString.class]?fbStamp([path copy]):nil;
  fbLoadStamp=(__bridge void *)stamp;
  atomic_fetch_add(&fbLoadsActive,1);
+#ifdef FB_STILL_VISIT
+ uint64_t previousVisit=fbLoadingVisit;
+ fbLoadingVisit=atomic_load(&fbStillVisit);
+ @try {fbOriginalLoad(obj,sel,path);}
+ @finally {fbLoadingVisit=previousVisit;atomic_fetch_sub(&fbLoadsActive,1);fbLoadStamp=previous;}
+#else
  @try {fbOriginalLoad(obj,sel,path);}
  @finally {atomic_fetch_sub(&fbLoadsActive,1);fbLoadStamp=previous;}
+#endif
 }
 static CGImageRef fbThumbnail(CGImageSourceRef src,size_t index,CFDictionaryRef options){
  uintptr_t caller=(uintptr_t)ptrauth_strip(__builtin_return_address(0),ptrauth_key_return_address);

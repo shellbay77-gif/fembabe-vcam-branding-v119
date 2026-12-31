@@ -13,6 +13,7 @@
 #import <CoreImage/CoreImage.h>
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurfaceRef.h>
+#import "FBStillVisit.h"
 #import "FBPhotoCache.h"
 #import "FBSelection.h"
 static IMP original,originalLogin;
@@ -1087,21 +1088,11 @@ static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
 static __weak id rotationOwner;
 static volatile int lastGalleryRotation;
 static IMP origCurrentRotation,origSetCurrentRotation;
-// Media-switch rotation pre-emption (see setLastMediaKeyHook): the engine's switch resets rotation to a default and
-// publishes it before our restore lands, so a rotated clip flashes the wrong rotation. While the switch's own visit
-// (fbNewVisit/fbStillVisiting) is current AND its restore hasn't run yet, force the engine's reset to the incoming
-// clip's saved rotation, so the correct rotation publishes on the first frame. Scoped to that one visit (not a time
-// window): a newer switch makes a new visit -> this override auto-invalidates; and we clear fbSwitchVisit the instant
-// the restore runs, so manual rotation right after the switch settles is NOT clamped.
-static volatile int fbSwitchRotation;
-static id fbSwitchVisit;   // the switch visit the override is bound to; nil = no override
 static int currentRotationHook(id self,SEL cmd){
  rotationOwner=self;
  int r=((int(*)(id,SEL))origCurrentRotation)(self,cmd);lastGalleryRotation=r;return r;
 }
 static void setCurrentRotationHook(id self,SEL cmd,int r){
- id sv=fbSwitchVisit;
- if(sv&&fbStillVisiting(self,sv)&&r!=fbSwitchRotation)r=fbSwitchRotation;   // engine's switch reset -> force saved
  rotationOwner=self;lastGalleryRotation=r;
  ((void(*)(id,SEL,int))origSetCurrentRotation)(self,cmd,r);
 }
@@ -1389,6 +1380,7 @@ static void render2Hook(CIContext *self,SEL _cmd,CIImage *image,CVPixelBufferRef
  BOOL big=(double)CVPixelBufferGetWidth(source)*(double)CVPixelBufferGetHeight(source)>=FB_PREZOOM_MIN_SOURCE_PIXELS;
  if(!big){untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
  BOOL supported=currentPrezoom(&z,&px,&py,&rot);
+ if(still)fbResolveStill(source,&supported,&z,&px,&py,&rot);
  double cameraZoom=1;int wide=1;
  BOOL prezoomed=supported&&prezoomPlan(frame,z,rot,&cameraZoom,&wide);
  CIImage *drawn=prezoomed?prezoomImage(image,z,px,py,rot,cameraZoom,wide,NULL):image;
@@ -1413,7 +1405,9 @@ static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,
  }
  return ok;
 }
+static __thread int fbFrameAngle=-1;
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
+ int frameAngle=-1;
  overrideCameraZoom=1;
  BOOL prezoomed=NO;FBViewRect region={0,0,1,1};
  CFDataRef tag=frame?(CFDataRef)CVBufferGetAttachment(frame,kFBPrezoomTag,NULL):NULL;
@@ -1422,6 +1416,7 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
   CVPixelBufferRef source=(CVPixelBufferRef)CVBufferGetAttachment(frame,kFBPrezoomSource,NULL);
   double z=1,px=0,py=0;int rot=0;
   BOOL supported=currentPrezoom(&z,&px,&py,&rot);
+  if(source && fbResolveStill(source,&supported,&z,&px,&py,&rot))frameAngle=rot;
   double cameraZoom=1;int wide=1;
   BOOL want=supported&&prezoomPlan(frame,z,rot,&cameraZoom,&wide);
   BOOL same=want==(rec.prezoomed!=0)&&(!want||(fabs(z-rec.z)<1e-6&&fabs(px-rec.px)<1e-6&&fabs(py-rec.py)<1e-6&&rot==rec.rotation&&fabs(cameraZoom-rec.cameraZoom)<1e-6));
@@ -1430,6 +1425,8 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
    tagFrame(frame,source,want?z:1,want?px:0,want?py:0,want?rot:0,want?cameraZoom:1,want);
    rec.prezoomed=want;rec.z=z;rec.px=px;rec.py=py;rec.rotation=want?rot:0;rec.cameraZoom=want?cameraZoom:1;
   }
+  // If a redraw failed keep the angle that matches the existing crop.
+  if(frameAngle>=0 && rec.prezoomed)frameAngle=rec.rotation;
   // Whatever the pixels hold now decides the header: pre-zoomed pixels always get an identity zoom/pan header
   // (even if a redraw failed), plain pixels keep the engine's transform. Never a mismatch.
   prezoomed=rec.prezoomed!=0;
@@ -1450,12 +1447,19 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  atomic_store(&servedPrezoomRegion,composable?fb_view_pack(region):0);atomic_store(&servedPrezoomAt,now);
  atomic_store(&lastServedPrezoomStill,tag!=NULL&&CVBufferGetAttachment(frame,kFBPrezoomSource,NULL)!=NULL);
  overrideHeaderTransform=prezoomed;
+ int priorAngle=fbFrameAngle;
+ fbFrameAngle=frameAngle;
  void *result=origSlotWrite(frame,seq);
+ fbFrameAngle=priorAngle;
  overrideHeaderTransform=0;
  return result;
 }
 static void *headerValuesHook(float *zoom,float *panX,float *panY,int *rotation,int *flip,uint64_t *packed){
  void *result=origHeaderValues(zoom,panX,panY,rotation,flip,packed);
+ if(fbFrameAngle>=0){
+  if(rotation)*rotation=fbFrameAngle;
+  if(packed && *packed)*packed=fbStillPackAngle(*packed,fbFrameAngle);
+ }
  if(overrideHeaderTransform){             // this frame's pixels already carry the zoom/pan
   float cz=(float)(overrideCameraZoom>1?overrideCameraZoom:1);
   if(zoom)*zoom=cz;
@@ -2032,13 +2036,7 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
    perMediaSave();
   }
  }
- // Open the rotation pre-emption window BEFORE the engine's reset runs, so its setCurrentRotation: reset is forced
- // to the incoming clip's saved rotation (no flash). Only when the incoming clip has a saved rotation.
- if(switching&&origSetCurrentRotation&&visit){
-  NSDictionary *inc=perMediaStore[key];
-  NSNumber *ir=[inc isKindOfClass:NSDictionary.class]?inc[@"currentRotation"]:nil;
-  if(ir){fbSwitchRotation=ir.intValue;fbSwitchVisit=visit;}   // bind the reset-override to THIS switch's visit
- }
+ if(visit)fbAdvanceStillVisit();
  ((void(*)(id,SEL,id))origSetLastMediaKey)(self,cmd,key);
  if(!switching)return;
  NSDictionary *saved=perMediaStore[key];
@@ -2049,13 +2047,10 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
   id now=((id(*)(id,SEL))objc_msgSend)(o,sel_registerName("lastMediaKey"));
   if(![now isKindOfClass:NSString.class]||![now isEqualToString:wanted])return;   // switched on again meanwhile
   @try{perMediaApply(o,saved,visit);}@catch(__unused NSException *e){}
-  if(fbSwitchVisit==visit)fbSwitchVisit=nil;   // restore ran -> end reset-override, manual rotation now honoured
  };
  // After the engine's own reset (same main-queue turn), and once more shortly after in case it lands later.
  dispatch_async(dispatch_get_main_queue(),apply);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),apply);
- // Safety: never leave the override bound to a stale visit if the restore never ran (e.g. unvisited media).
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(fbSwitchVisit==visit)fbSwitchVisit=nil;});
 }
 static void installPerMediaSettings(void){
  static BOOL done;if(done)return;
@@ -2152,6 +2147,7 @@ static void install(unsigned attempt){
    startReadinessPublisher();
    installPerMediaSettings();
    fbInstallPhotoCache(avsImageBase,localData);
+   if(fbOriginalLoad)fbInstallStillVisit(localData);
    Method canLoad=class_getInstanceMethod(NSClassFromString(@"NSItemProvider"),sel_registerName("canLoadObjectOfClass:"));
    if(canLoad&&avsImageBase&&method_getNumberOfArguments(canLoad)==3&&!originalCanLoadObjectOfClass)originalCanLoadObjectOfClass=method_setImplementation(canLoad,(IMP)canLoadObjectOfClassHook);
    Method panelWebsite=panel?class_getInstanceMethod(panel,sel_registerName("openWebsiteTapped")):NULL;if(panelWebsite)method_setImplementation(panelWebsite,(IMP)openWebsite);
