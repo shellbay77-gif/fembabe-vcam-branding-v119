@@ -1408,7 +1408,8 @@ static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,
 }
 static __thread int fbFrameAngle=-1;
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
- int frameAngle=-1;
+ uint64_t pending=atomic_load(&fbVideoChange);
+ int frameAngle=pending>1?fbOutgoingAngle(pending,fbVideoNow()):-1;
  overrideCameraZoom=1;
  BOOL prezoomed=NO;FBViewRect region={0,0,1,1};
  CFDataRef tag=frame?(CFDataRef)CVBufferGetAttachment(frame,kFBPrezoomTag,NULL):NULL;
@@ -2038,7 +2039,14 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
    perMediaSave();
   }
  }
- if(visit)fbAdvanceStillVisit();
+ if(visit){
+  uint64_t state=atomic_load(&fbVideoChange);
+  if(switching && state){
+   uint64_t next=fbBeginVideoChange(state,galleryRotation(),fbVideoNow());
+   atomic_compare_exchange_strong(&fbVideoChange,&state,next);
+  }else if(!switching)atomic_store(&fbVideoChange,0);
+  fbAdvanceStillVisit();
+ }
  ((void(*)(id,SEL,id))origSetLastMediaKey)(self,cmd,key);
  if(!switching)return;
  NSDictionary *saved=perMediaStore[key];
