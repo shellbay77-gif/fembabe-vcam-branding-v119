@@ -26,6 +26,7 @@
 #include <ptrauth.h>
 #include <stdint.h>
 #include <string.h>
+#include <notify.h>
 
 typedef void *(*TransformFn)(void *, uint64_t, uint64_t, uint64_t, uint64_t, void *, void *, double, double);
 typedef uint64_t (*RenderFn)(void *, void *, uint64_t, uint64_t);
@@ -38,6 +39,7 @@ typedef uint64_t (*RenderFn)(void *, void *, uint64_t, uint64_t);
 #define OFF_TRANSFORM_CALL 0xa848
 #define OFF_RENDER_CALL 0xa86c
 #define OFF_FALLBACK_CALL 0xa9b8
+#define OFF_LIVE_RET 0x10828
 static const uint8_t transformStart[12] = {0x7f, 0x23, 0x03, 0xd5, 0xef, 0x3b, 0xb6, 0x6d, 0xed, 0x33, 0x01, 0x6d};
 static const uint8_t renderStart[12] = {0x7f, 0x23, 0x03, 0xd5, 0xff, 0x43, 0x04, 0xd1, 0xef, 0x3b, 0x07, 0x6d};
 static const uint8_t transformCall[4] = {0x47, 0x10, 0x00, 0x94};
@@ -49,6 +51,7 @@ static const uint8_t fallbackRenderCall[4] = {0x9d, 0x03, 0x00, 0x94};
 #define OFF_TRANSFORM_CALL 0xa860
 #define OFF_RENDER_CALL 0xa884
 #define OFF_FALLBACK_CALL 0xa9cc
+#define OFF_LIVE_RET 0xffffffff
 static const uint8_t transformStart[12] = {0xef, 0x3b, 0xb6, 0x6d, 0xed, 0x33, 0x01, 0x6d, 0xeb, 0x2b, 0x02, 0x6d};
 static const uint8_t renderStart[12] = {0xff, 0x43, 0x04, 0xd1, 0xef, 0x3b, 0x07, 0x6d, 0xed, 0x33, 0x08, 0x6d};
 static const uint8_t transformCall[4] = {0xfb, 0x0f, 0x00, 0x94};
@@ -120,10 +123,22 @@ static int framePreviewRotation(void) {
     return -1;
 }
 
+// The content-synced live rotation published by FemBabeOneKey (com.fembabe.livrot). Returns 0/90/180/270 while a
+// video->photo switch hold is active, else -1 (no override; engine's own rotation stands). One cheap state read.
+static int fbLiveRotTok = -1;
+static int fbLiveRotOverride(void) {
+    if (fbLiveRotTok < 0 && notify_register_check("com.fembabe.livrot", &fbLiveRotTok) != NOTIFY_STATUS_OK) { fbLiveRotTok = -1; return -1; }
+    uint64_t state = 0;
+    if (notify_get_state(fbLiveRotTok, &state) != NOTIFY_STATUS_OK) return -1;
+    if (!(state >> 32)) return -1;              // high word clear = no override active
+    return 90 * (int)(state & 3);
+}
+
 static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width, uint64_t height, void *x5,
                            void *settings, double sourceWidth, double sourceHeight) {
     __atomic_add_fetch(&stTransformAll, 1, __ATOMIC_RELAXED);
-    if (returnAddress(__builtin_return_address(0)) == vcBase + RET_TRANSFORM) {
+    uintptr_t xfCaller = returnAddress(__builtin_return_address(0));
+    if (xfCaller == vcBase + RET_TRANSFORM) {
         __atomic_add_fetch(&stTransformComposer, 1, __ATOMIC_RELAXED);
         swapNextRender = 0;
         if (settings) {
@@ -137,6 +152,12 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
                 swapNextRender = 1;
             }
         }
+    } else if (xfCaller == vcBase + OFF_LIVE_RET && settings) {
+        // Live-preview path: during a video->photo switch the engine's settings+8 rotation flips to the incoming
+        // angle a frame or two before the photo content arrives, rotating the outgoing video frame (sideways flash).
+        // FemBabeOneKey publishes the content-synced angle; apply it here so rotation never leads the content.
+        int liveRot = fbLiveRotOverride();
+        if (liveRot >= 0) *(int *)((char *)settings + 8) = liveRot;
     }
     void *r = origTransform(image, x1, x2, width, height, x5, settings, sourceWidth, sourceHeight);
     statsMaybeFlush();
