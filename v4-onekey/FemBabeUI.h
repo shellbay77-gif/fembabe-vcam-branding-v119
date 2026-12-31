@@ -1087,17 +1087,21 @@ static void setMenuModeHook(id self,SEL cmd,NSInteger mode){
 static __weak id rotationOwner;
 static volatile int lastGalleryRotation;
 static IMP origCurrentRotation,origSetCurrentRotation;
-// Media-switch rotation pre-emption (see setLastMediaKeyHook): during a brief switch window force the engine's own
-// reset to the incoming clip's saved rotation so the correct rotation publishes on the first frame (no flash).
+// Media-switch rotation pre-emption (see setLastMediaKeyHook): the engine's switch resets rotation to a default and
+// publishes it before our restore lands, so a rotated clip flashes the wrong rotation. While the switch's own visit
+// (fbNewVisit/fbStillVisiting) is current AND its restore hasn't run yet, force the engine's reset to the incoming
+// clip's saved rotation, so the correct rotation publishes on the first frame. Scoped to that one visit (not a time
+// window): a newer switch makes a new visit -> this override auto-invalidates; and we clear fbSwitchVisit the instant
+// the restore runs, so manual rotation right after the switch settles is NOT clamped.
 static volatile int fbSwitchRotation;
-static volatile int fbSwitchActive;
-static volatile unsigned fbSwitchGen;
+static id fbSwitchVisit;   // the switch visit the override is bound to; nil = no override
 static int currentRotationHook(id self,SEL cmd){
  rotationOwner=self;
  int r=((int(*)(id,SEL))origCurrentRotation)(self,cmd);lastGalleryRotation=r;return r;
 }
 static void setCurrentRotationHook(id self,SEL cmd,int r){
- if(fbSwitchActive&&r!=fbSwitchRotation)r=fbSwitchRotation;   // engine's switch reset -> force saved rotation
+ id sv=fbSwitchVisit;
+ if(sv&&fbStillVisiting(self,sv)&&r!=fbSwitchRotation)r=fbSwitchRotation;   // engine's switch reset -> force saved
  rotationOwner=self;lastGalleryRotation=r;
  ((void(*)(id,SEL,int))origSetCurrentRotation)(self,cmd,r);
 }
@@ -2030,15 +2034,10 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
  }
  // Open the rotation pre-emption window BEFORE the engine's reset runs, so its setCurrentRotation: reset is forced
  // to the incoming clip's saved rotation (no flash). Only when the incoming clip has a saved rotation.
- if(switching&&origSetCurrentRotation){
+ if(switching&&origSetCurrentRotation&&visit){
   NSDictionary *inc=perMediaStore[key];
   NSNumber *ir=[inc isKindOfClass:NSDictionary.class]?inc[@"currentRotation"]:nil;
-  if(ir){
-   fbSwitchRotation=ir.intValue;
-   fbSwitchActive=1;
-   unsigned g=++fbSwitchGen;
-   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(fbSwitchGen==g)fbSwitchActive=0;});
-  }
+  if(ir){fbSwitchRotation=ir.intValue;fbSwitchVisit=visit;}   // bind the reset-override to THIS switch's visit
  }
  ((void(*)(id,SEL,id))origSetLastMediaKey)(self,cmd,key);
  if(!switching)return;
@@ -2050,10 +2049,13 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
   id now=((id(*)(id,SEL))objc_msgSend)(o,sel_registerName("lastMediaKey"));
   if(![now isKindOfClass:NSString.class]||![now isEqualToString:wanted])return;   // switched on again meanwhile
   @try{perMediaApply(o,saved,visit);}@catch(__unused NSException *e){}
+  if(fbSwitchVisit==visit)fbSwitchVisit=nil;   // restore ran -> end reset-override, manual rotation now honoured
  };
  // After the engine's own reset (same main-queue turn), and once more shortly after in case it lands later.
  dispatch_async(dispatch_get_main_queue(),apply);
  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),apply);
+ // Safety: never leave the override bound to a stale visit if the restore never ran (e.g. unvisited media).
+ dispatch_after(dispatch_time(DISPATCH_TIME_NOW,400*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(fbSwitchVisit==visit)fbSwitchVisit=nil;});
 }
 static void installPerMediaSettings(void){
  static BOOL done;if(done)return;
