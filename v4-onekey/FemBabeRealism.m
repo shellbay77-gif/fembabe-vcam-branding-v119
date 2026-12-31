@@ -36,6 +36,8 @@
 // com.fembabe.realism.norppg == 1 disables just the pulse.
 #define K_OFF    "com.fembabe.realism.off"
 #define K_NORPPG "com.fembabe.realism.norppg"
+#define K_NOGRAIN  "com.fembabe.realism.nograin"    // 1 = grain off (grain is ON by default)
+#define K_GRAINAMP "com.fembabe.realism.grainamp"   // live amplitude in thousandths (e.g. 12 -> 0.012); 0 = use default
 #define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
@@ -44,12 +46,14 @@
 #define RPPG_AMP      0.005      // 0.5% luma pulse (invisible, rPPG-detectable)
 #define RPPG_BPM      66.0       // resting heart rate
 #define PULSE_N       256        // pulse LUT resolution
+#define GRAIN_AMP     0.012      // default sensor-noise amplitude (~1.2% of full range), subtle + luma-modulated
 
 static os_log_t gLog;
-static int tOff = -1, tNoRppg = -1;
+static int tOff = -1, tNoRppg = -1, tNoGrain = -1, tGrainAmp = -1;
 static IMP gOrigRender;
 
 static float   gPulse[PULSE_N];
+static CIColorKernel *gGrain;    // compiled once at load; GPU per-pixel noise, no CPU readback
 
 static double fbNow(void) {
     static mach_timebase_info_data_t tb;
@@ -79,6 +83,31 @@ static void fbBuildPulse(void) {
     for (int i = 0; i < PULSE_N; i++) { raw[i] -= mean; if (fabs(raw[i]) > amax) amax = fabs(raw[i]); }
     for (int i = 0; i < PULSE_N; i++) gPulse[i] = (float)(amax > 0 ? raw[i] / amax : 0.0);
 }
+// GPU luma-modulated sensor grain. One CIColorKernel pass, fused into the render that already runs on the GPU:
+//  - per-pixel value-noise hashed from destCoord()+seed (seed changes each frame -> temporally fresh, like real
+//    sensor noise, NOT a static fixed-pattern that would itself be a tell),
+//  - amplitude = read-noise floor + shot noise that grows with sqrt(luma) (physical sensor model),
+//  - added equally to RGB so it reads as luminance noise; chroma essentially untouched.
+// No sampler reads of neighbours, no CPU readback, no allocation -> negligible GPU cost, zero CPU/RAM-per-frame.
+static NSString * const kGrainSrc =
+    @"kernel vec4 fbGrain(__sample s, float seed, float amp) {\n"
+    @"  vec2 p = destCoord();\n"
+    @"  float n = fract(sin(dot(p, vec2(12.9898, 78.233)) + seed) * 43758.5453) - 0.5;\n"
+    @"  float luma = clamp(dot(s.rgb, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);\n"
+    @"  float sigma = amp * (0.5 + 0.5 * sqrt(luma));\n"   // read-noise floor + sqrt(signal) shot noise
+    @"  return vec4(s.rgb + n * sigma, s.a);\n"
+    @"}";
+static void fbBuildGrain(void) {
+    @try {
+        NSArray *ks = [CIColorKernel kernelsWithString:kGrainSrc];
+        if (ks.count) gGrain = (CIColorKernel *)ks.firstObject;
+    } @catch (__unused id e) { gGrain = nil; }
+}
+static double fbGrainAmp(void) {
+    uint64_t v = fbState(tGrainAmp);
+    return v ? (double)v / 1000.0 : GRAIN_AMP;   // live-tunable via notify; 0 -> default
+}
+
 // Build the GPU filter chain on the INPUT CIImage. No CPU access to the pixel buffer at all.
 static id fbApplyFilters(id imageIn) {
     @try {
@@ -102,8 +131,18 @@ static id fbApplyFilters(id imageIn) {
                   [ex setValue:@(log2(gain)) forKey:@"inputEV"];
                   if (ex.outputImage) img = ex.outputImage; }
 
-        // (grain + vignette removed - they were the GPU-heavy / over-noisy parts; the pulse+drift above is the
-        //  liveness-relevant effect and is effectively free: one global exposure filter per frame.)
+        // 2) sensor grain (GPU kernel, luma-modulated, temporally fresh). Vignette stays removed. Grain is the
+        //    liveness-relevant tell SpecterCam's libspcamnorm adds and a weak video fails without; here it costs one
+        //    fused GPU pass and no CPU/RAM. On by default; com.fembabe.realism.nograin == 1 disables just grain.
+        if (gGrain && fbState(tNoGrain) == 0) {
+            double amp = fbGrainAmp();
+            if (amp > 0.0) {
+                float seed = (float)fmod(t * 60.0, 6283.0);   // new phase each frame -> fresh noise field
+                CIImage *g = [gGrain applyWithExtent:img.extent
+                                            arguments:@[img, @(seed), @(amp)]];
+                if (g) img = g;
+            }
+        }
         return img;
     } @catch (__unused id e) { return imageIn; }
 }
@@ -128,7 +167,10 @@ __attribute__((constructor)) static void FBRealismInit(void) {
 
         notify_register_check(K_OFF, &tOff);
         notify_register_check(K_NORPPG, &tNoRppg);
+        notify_register_check(K_NOGRAIN, &tNoGrain);
+        notify_register_check(K_GRAINAMP, &tGrainAmp);
         fbBuildPulse();
+        fbBuildGrain();
 
         Class ctx = objc_getClass("CIContext");
         SEL sel = @selector(render:toCVPixelBuffer:bounds:colorSpace:);
