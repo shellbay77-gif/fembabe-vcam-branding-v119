@@ -1379,8 +1379,9 @@ static void render2Hook(CIContext *self,SEL _cmd,CIImage *image,CVPixelBufferRef
  BOOL still=!looksLikeVideo(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
  BOOL big=(double)CVPixelBufferGetWidth(source)*(double)CVPixelBufferGetHeight(source)>=FB_PREZOOM_MIN_SOURCE_PIXELS;
  if(!big){untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
+ uint64_t sampledVisit=still?atomic_load(&fbStillVisit):0;
  BOOL supported=currentPrezoom(&z,&px,&py,&rot);
- if(still)fbResolveStill(source,&supported,&z,&px,&py,&rot);
+ if(still)fbResolveStill(sampledVisit,source,&supported,&z,&px,&py,&rot);
  double cameraZoom=1;int wide=1;
  BOOL prezoomed=supported&&prezoomPlan(frame,z,rot,&cameraZoom,&wide);
  CIImage *drawn=prezoomed?prezoomImage(image,z,px,py,rot,cameraZoom,wide,NULL):image;
@@ -1415,8 +1416,9 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
   FBPrezoomRecord rec;memcpy(&rec,CFDataGetBytePtr(tag),sizeof rec);
   CVPixelBufferRef source=(CVPixelBufferRef)CVBufferGetAttachment(frame,kFBPrezoomSource,NULL);
   double z=1,px=0,py=0;int rot=0;
+  uint64_t sampledVisit=source?atomic_load(&fbStillVisit):0;
   BOOL supported=currentPrezoom(&z,&px,&py,&rot);
-  if(source && fbResolveStill(source,&supported,&z,&px,&py,&rot))frameAngle=rot;
+  if(source && fbResolveStill(sampledVisit,source,&supported,&z,&px,&py,&rot))frameAngle=rot;
   double cameraZoom=1;int wide=1;
   BOOL want=supported&&prezoomPlan(frame,z,rot,&cameraZoom,&wide);
   BOOL same=want==(rec.prezoomed!=0)&&(!want||(fabs(z-rec.z)<1e-6&&fabs(px-rec.px)<1e-6&&fabs(py-rec.py)<1e-6&&rot==rec.rotation&&fabs(cameraZoom-rec.cameraZoom)<1e-6));

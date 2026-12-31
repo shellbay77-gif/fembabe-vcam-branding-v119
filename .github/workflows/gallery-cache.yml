@@ -9,6 +9,9 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - run: |
+          xcrun clang tests/previewfill/test_view_rect.c -o geometry && ./geometry
+          xcrun clang v4-onekey/visit_test.c -o visit && ./visit
       - run: xcrun clang v4-onekey/cpu_test.c -o cpu_test && ./cpu_test
       - run: |
           xcrun clang -fobjc-arc -framework Foundation -framework ImageIO -framework CoreGraphics v4-onekey/photo_test.m -o photo_test
