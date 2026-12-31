@@ -99,7 +99,12 @@ static NSString * const kGrainSrc =
     @"}";
 static void fbBuildGrain(void) {
     @try {
+        // The string-based CI kernel API is deprecated (iOS 12+) but still functional on iOS 18 and avoids shipping a
+        // precompiled .ci.metallib; suppress just the deprecation warning so -Werror doesn't trip. nil -> grain no-ops.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
         NSArray *ks = [CIColorKernel kernelsWithString:kGrainSrc];
+#pragma clang diagnostic pop
         if (ks.count) gGrain = (CIColorKernel *)ks.firstObject;
     } @catch (__unused id e) { gGrain = nil; }
 }
