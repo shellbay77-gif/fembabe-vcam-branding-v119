@@ -2005,6 +2005,21 @@ static void perMediaSave(void){
   if(![copy writeToFile:FB_PERMEDIA_PATH atomically:YES])atomic_store(&fbWriteFailed,true);
  });
 }
+// Media-switch rotation pre-emption: the engine's switch resets the transform to defaults and PUBLISHES it (first
+// frame of the new clip renders at the default rotation) before our deferred per-media apply lands, so a rotated
+// clip flashes through the wrong rotation on switch. During a brief switch window we force the engine's own
+// setCurrentRotation: calls to the incoming clip's saved rotation, so the engine publishes the CORRECT rotation from
+// the first frame. Pure pass-through outside the window; the window auto-closes after 500ms (generation-guarded so a
+// rapid A->B->C switch doesn't clear early), so manual rotation is never clamped.
+static IMP origSetCurrentRotation;
+static atomic_int fbSwitchRotation;
+static atomic_bool fbSwitchActive;
+static atomic_uint fbSwitchGen;
+static void setCurrentRotationHook(id self,SEL cmd,int rot){
+ int want=rot;
+ if(atomic_load(&fbSwitchActive)){int r=atomic_load(&fbSwitchRotation);if(rot!=r)want=r;}
+ ((void(*)(id,SEL,int))origSetCurrentRotation)(self,cmd,want);
+}
 static void setLastMediaKeyHook(id self,SEL cmd,id key){
  id old=nil;
  @try{if([self respondsToSelector:sel_registerName("lastMediaKey")])old=((id(*)(id,SEL))objc_msgSend)(self,sel_registerName("lastMediaKey"));}@catch(__unused NSException *e){}
@@ -2020,6 +2035,18 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
   if(dirty){
    while(perMediaStore.count>64)[perMediaStore removeObjectForKey:perMediaStore.allKeys.firstObject];
    perMediaSave();
+  }
+ }
+ // Open the rotation pre-emption window BEFORE the engine's reset runs, so its setCurrentRotation: reset is forced
+ // to the incoming clip's saved rotation (no flash). Only when the incoming clip has a saved rotation.
+ if(switching&&origSetCurrentRotation){
+  NSDictionary *inc=perMediaStore[key];
+  NSNumber *ir=[inc isKindOfClass:NSDictionary.class]?inc[@"currentRotation"]:nil;
+  if(ir){
+   atomic_store(&fbSwitchRotation,ir.intValue);
+   atomic_store(&fbSwitchActive,true);
+   unsigned g=atomic_fetch_add(&fbSwitchGen,1)+1;
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW,500*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if(atomic_load(&fbSwitchGen)==g)atomic_store(&fbSwitchActive,false);});
   }
  }
  ((void(*)(id,SEL,id))origSetLastMediaKey)(self,cmd,key);
@@ -2051,6 +2078,9 @@ static void installPerMediaSettings(void){
   objc_registerClassPair(sw);perMediaSwitchClass=sw;
  }else perMediaSwitchClass=NSClassFromString(@"FBPerMediaSwitch");
  origSetLastMediaKey=method_setImplementation(set,(IMP)setLastMediaKeyHook);
+ // Hook rotation setter on the same overlay so switch-time resets can be pre-empted (see setCurrentRotationHook).
+ Method rotm=class_getInstanceMethod(overlay,sel_registerName("setCurrentRotation:"));
+ if(rotm&&strcmp(method_getTypeEncoding(rotm),"v20@0:8i16")==0)origSetCurrentRotation=method_setImplementation(rotm,(IMP)setCurrentRotationHook);
 }
 static void startReadinessPublisher(void){
  static dispatch_source_t timer;static int token=-1;static uint64_t generation;static int lastReady=-1;
