@@ -60,6 +60,7 @@ static const uint8_t fallbackRenderCall[4] = {0x94, 0x03, 0x00, 0x94};
 #endif
 #define RET_TRANSFORM (OFF_TRANSFORM_CALL + 4)
 #define RET_RENDER (OFF_RENDER_CALL + 4)
+#define LIVE_ROT_HOLD 3   // frames a new live-preview angle must persist before it's applied (debounce; ~100ms)
 
 static uintptr_t vcBase;
 static TransformFn origTransform;
@@ -123,17 +124,6 @@ static int framePreviewRotation(void) {
     return -1;
 }
 
-// The content-synced live rotation published by FemBabeOneKey (com.fembabe.livrot). Returns 0/90/180/270 while a
-// video->photo switch hold is active, else -1 (no override; engine's own rotation stands). One cheap state read.
-static int fbLiveRotTok = -1;
-static int fbLiveRotOverride(void) {
-    if (fbLiveRotTok < 0 && notify_register_check("com.fembabe.livrot", &fbLiveRotTok) != NOTIFY_STATUS_OK) { fbLiveRotTok = -1; return -1; }
-    uint64_t state = 0;
-    if (notify_get_state(fbLiveRotTok, &state) != NOTIFY_STATUS_OK) return -1;
-    if (!(state >> 32)) return -1;              // high word clear = no override active
-    return 90 * (int)(state & 3);
-}
-
 static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width, uint64_t height, void *x5,
                            void *settings, double sourceWidth, double sourceHeight) {
     __atomic_add_fetch(&stTransformAll, 1, __ATOMIC_RELAXED);
@@ -153,11 +143,21 @@ static void *transformHook(void *image, uint64_t x1, uint64_t x2, uint64_t width
             }
         }
     } else if (xfCaller == vcBase + OFF_LIVE_RET && settings) {
-        // Live-preview path: during a video->photo switch the engine's settings+8 rotation flips to the incoming
-        // angle a frame or two before the photo content arrives, rotating the outgoing video frame (sideways flash).
-        // FemBabeOneKey publishes the content-synced angle; apply it here so rotation never leads the content.
-        int liveRot = fbLiveRotOverride();
-        if (liveRot >= 0) *(int *)((char *)settings + 8) = liveRot;
+        // Live-preview path: on a video->photo switch the engine flips settings+8 to the incoming angle (and
+        // transiently through the default, e.g. 90->0->90) 1-2 frames BEFORE the new photo content arrives, so the
+        // outgoing video frame gets rotated = sideways flash. Debounce it: require a new angle to persist
+        // LIVE_ROT_HOLD frames before adopting it. A transient reset blip never persists -> never applied; a real
+        // rotation change lands a couple frames later, by which time the content has caught up. Rotation stays synced
+        // to content without touching pixels. Live path ONLY; the still/shutter composer (RET_TRANSFORM) is untouched,
+        // so rotated-shutter/zoom quality is unaffected.
+        static int outRot = -1, pendRot = -1, hold = 0;
+        int want = *(int *)((char *)settings + 8);
+        if (outRot < 0) outRot = want;                  // first frame: adopt as-is
+        if (want != outRot) {
+            if (want == pendRot) { if (--hold <= 0) { outRot = want; pendRot = -1; } }
+            else { pendRot = want; hold = LIVE_ROT_HOLD; }
+            *(int *)((char *)settings + 8) = outRot;    // hold the stable angle until the new one persists
+        } else { pendRot = -1; hold = 0; }
     }
     void *r = origTransform(image, x1, x2, width, height, x5, settings, sourceWidth, sourceHeight);
     statsMaybeFlush();

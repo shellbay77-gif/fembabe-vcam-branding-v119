@@ -1407,16 +1407,6 @@ static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,
  return ok;
 }
 static __thread int fbFrameAngle=-1;
-// Publish the content-synced live rotation so the camera daemon (FemBabeCamFix) applies THIS held angle at the
-// live-preview transform instead of the engine's early out-of-band rotation -> kills the video->photo switch flash.
-// Only active during a switch hold (state high bit set); otherwise 0 = no override (engine's own rotation stands).
-// One int notify set per served frame: negligible cost, no pixels touched, daemon<->springboard only (stealth-safe).
-static int fbLiveRotToken=-1;
-static void fbPublishLiveRotation(int angle){
- if(fbLiveRotToken<0 && notify_register_check("com.fembabe.livrot",&fbLiveRotToken)!=NOTIFY_STATUS_OK){fbLiveRotToken=-1;return;}
- uint64_t state=(angle>=0)?((1ull<<32)|(uint64_t)((((angle%360)+360)%360)/90 & 3)):0;
- notify_set_state(fbLiveRotToken,state);
-}
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  uint64_t pending=atomic_load(&fbVideoChange);
  int frameAngle=pending>1?fbOutgoingAngle(pending,fbVideoNow()):-1;
@@ -1462,9 +1452,6 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  atomic_store(&servedPrezoomRegion,composable?fb_view_pack(region):0);atomic_store(&servedPrezoomAt,now);
  atomic_store(&lastServedPrezoomStill,tag!=NULL&&CVBufferGetAttachment(frame,kFBPrezoomSource,NULL)!=NULL);
  overrideHeaderTransform=prezoomed;
- // Publish the content-synced angle for the live-preview transform (held outgoing angle during a video->photo switch,
- // flips to the photo angle on the frame the photo content actually arrives). Only during a hold.
- fbPublishLiveRotation((pending>1&&frameAngle>=0)?frameAngle:-1);
  int priorAngle=fbFrameAngle;
  fbFrameAngle=frameAngle;
  void *result=origSlotWrite(frame,seq);
