@@ -3,17 +3,22 @@
 #include <assert.h>
 #include <stdio.h>
 int main(void){
- for(int a=0;a<360;a+=90){
-  assert(!fbBeginVideoChange(0,a,100));
-  uint64_t pending=fbBeginVideoChange(1,a,100);
-  assert(fbOutgoingAngle(1,100)==-1);
-  assert(fbOutgoingAngle(pending,130)==a);
-  assert(fbBeginVideoChange(pending,(a+90)%360,150)==pending);
-  assert(fbOutgoingAngle(pending,1099)==a);
-  assert(fbOutgoingAngle(pending,1100)==-1);
-  assert(fbOutgoingAngle(0,131)==-1);
- }
- puts("PASS video angle hold, rapid changes, release and timeout");
+ FBFraming video={1,0,0,0,0,200,true}, photo={2.5,.2,-.3,90,1,0x8001000000000001ull,true};
+ FBSwap s={video,2,1100};
+ assert(fbUsePrior(&s,0,110)); // early independent settings
+ assert(fbUsePrior(&s,1,150)); // last video frame
+ assert(!fbUsePrior(&s,2,200));
+ fbPublished(&s,2,2,photo);
+ assert(!fbUsePrior(&s,0,201) && s.last.angle==90 && s.last.z==2.5);
+ s.target=3;
+ assert(fbUsePrior(&s,2,300) && s.last.packed==photo.packed);
+ s.target=4;
+ fbPublished(&s,3,4,video);
+ assert(s.target==4 && s.last.angle==90);
+ assert(!fbUsePrior(&s,0,1100));
+ fbPublished(&s,4,4,video);
+ assert(!s.target && s.last.angle==0);
+ puts("PASS early settings, trailing video, zoomed photo, reverse switch, late completion, timeout");
  for(int r=0;r<360;r+=90)for(int zoom=1;zoom<=5;zoom++){
   FBStillState photo={.visit=1},a={1,zoom,.15,-.23,r,true};
   assert(fbStillChoose(&photo,1,&a));

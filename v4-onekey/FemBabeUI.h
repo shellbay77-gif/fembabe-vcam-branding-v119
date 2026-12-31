@@ -1378,7 +1378,11 @@ static void render2Hook(CIContext *self,SEL _cmd,CIImage *image,CVPixelBufferRef
  double z=1,px=0,py=0;int rot=0;
  BOOL still=!looksLikeVideo(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
  BOOL big=(double)CVPixelBufferGetWidth(source)*(double)CVPixelBufferGetHeight(source)>=FB_PREZOOM_MIN_SOURCE_PIXELS;
- if(!big){untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
+ CVBufferRemoveAttachment(frame,fbSmallVisit);
+ if(!big){
+  uint64_t small=still?fbSourceVisit(source):0;
+  if(small)CVBufferSetAttachment(frame,fbSmallVisit,(__bridge CFNumberRef)@(small),kCVAttachmentMode_ShouldNotPropagate);
+  untagFrame(frame);((void(*)(id,SEL,CIImage*,CVPixelBufferRef))origRender2)(self,_cmd,image,frame);return;}
  uint64_t sampledVisit=still?atomic_load(&fbStillVisit):0;
  BOOL supported=currentPrezoom(&z,&px,&py,&rot);
  if(still)fbResolveStill(sampledVisit,source,&supported,&z,&px,&py,&rot);
@@ -1407,10 +1411,12 @@ static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,
  return ok;
 }
 static __thread int fbFrameAngle=-1;
+typedef struct {uint64_t visit;FBFraming sent;} FBWrite;
+static __thread FBWrite *fbWriting;
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
- uint64_t pending=atomic_load(&fbVideoChange);
- int frameAngle=pending>1?fbOutgoingAngle(pending,fbVideoNow()):-1;
+ int frameAngle=-1;
  uint64_t photoVisit=0;
+ uint64_t videoVisit=atomic_load(&fbVideoVisit);
  overrideCameraZoom=1;
  BOOL prezoomed=NO;FBViewRect region={0,0,1,1};
  CFDataRef tag=frame?(CFDataRef)CVBufferGetAttachment(frame,kFBPrezoomTag,NULL):NULL;
@@ -1454,9 +1460,19 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  overrideHeaderTransform=prezoomed;
  int priorAngle=fbFrameAngle;
  fbFrameAngle=frameAngle;
+ if(!photoVisit && frame){
+  NSNumber *small=(__bridge NSNumber *)CVBufferGetAttachment(frame,fbSmallVisit,NULL);
+  if(small)photoVisit=small.unsignedLongLongValue;
+ }
+ FBWrite writing={.visit=photoVisit?:videoVisit};
+ FBWrite *outer=fbWriting;fbWriting=&writing;
  void *result=origSlotWrite(frame,seq);
- if(photoVisit && photoVisit==atomic_load(&fbStillVisit) && frameAngle>=0 && pending>1)
-  atomic_compare_exchange_strong(&fbVideoChange,&pending,0);
+ fbWriting=outer;
+ if(writing.visit && writing.sent.valid){
+  os_unfair_lock_lock(&fbSwapLock);
+  fbPublished(&fbSwap,writing.visit,atomic_load(&fbStillVisit),writing.sent);
+  os_unfair_lock_unlock(&fbSwapLock);
+ }
  fbFrameAngle=priorAngle;
  overrideHeaderTransform=0;
  return result;
@@ -1464,10 +1480,6 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
 static void *headerValuesHook(float *zoom,float *panX,float *panY,int *rotation,int *flip,uint64_t *packed){
  void *result=origHeaderValues(zoom,panX,panY,rotation,flip,packed);
  int angle=fbFrameAngle;
- if(angle<0){
-  uint64_t pending=atomic_load(&fbVideoChange);
-  if(pending>1)angle=fbOutgoingAngle(pending,fbVideoNow());
- }
  if(angle>=0){
   if(rotation)*rotation=angle;
   if(packed && *packed)*packed=fbStillPackAngle(*packed,angle);
@@ -1485,6 +1497,21 @@ static void *headerValuesHook(float *zoom,float *panX,float *panY,int *rotation,
    uint64_t rf=*packed?(*packed&(0xFull<<48)):((uint64_t)(((rotation?*rotation:0)/90)&3)<<48)|((uint64_t)((flip&&*flip)?1:0)<<50);
    *packed=((uint64_t)llround(cz*200.0)&0xffff)|(10000ull<<16)|(10000ull<<32)|rf|(1ull<<63);
   }
+ }
+ // Standalone settings updates and trailing frames keep the last published framing.
+ os_unfair_lock_lock(&fbSwapLock);
+ FBFraming last=fbSwap.last;
+ bool hold=fbSwap.target && fbUsePrior(&fbSwap,fbWriting?fbWriting->visit:0,fbVideoNow());
+ os_unfair_lock_unlock(&fbSwapLock);
+ if(hold){
+  if(zoom)*zoom=last.z;
+  if(panX)*panX=last.x;
+  if(panY)*panY=last.y;
+  if(rotation)*rotation=last.angle;
+  if(flip)*flip=last.flip;
+  if(packed)*packed=last.packed;
+ }else if(fbWriting && zoom && panX && panY && rotation && flip && packed){
+  fbWriting->sent=(FBFraming){*zoom,*panX,*panY,*rotation,*flip,*packed,true};
  }
  return result;
 }
@@ -2049,17 +2076,17 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
   }
  }
  if(visit){
-  uint64_t state=atomic_load(&fbVideoChange);
-  if(switching && state){
-   uint64_t next=fbBeginVideoChange(state,galleryRotation(),fbVideoNow());
-   atomic_compare_exchange_strong(&fbVideoChange,&state,next);
-  }else if(!switching)atomic_store(&fbVideoChange,0);
-  fbAdvanceStillVisit();
+  os_unfair_lock_lock(&fbSwapLock);
+  uint64_t next=atomic_fetch_add(&fbStillVisit,1)+1;
+  fbSwap.target=switching && fbSwap.last.valid?next:0;
+  fbSwap.until=fbVideoNow()+1000;
+  if(!switching)fbSwap.last.valid=false;
+  os_unfair_lock_unlock(&fbSwapLock);
  }
  ((void(*)(id,SEL,id))origSetLastMediaKey)(self,cmd,key);
  if(!switching)return;
  NSDictionary *saved=perMediaStore[key];
- if(![saved isKindOfClass:NSDictionary.class])return;                // never adjusted: the engine's own behaviour
+ if(![saved isKindOfClass:NSDictionary.class])saved=@{@"currentRotation":@0,@"currentZoom":@1,@"currentPanX":@0,@"currentPanY":@0};
  __weak id weakSelf=self;NSString *wanted=[key copy];
  void (^apply)(void)=^{
   id o=weakSelf;if(!fbStillVisiting(o,visit))return;
@@ -2067,9 +2094,8 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
   if(![now isKindOfClass:NSString.class]||![now isEqualToString:wanted])return;   // switched on again meanwhile
   @try{perMediaApply(o,saved,visit);}@catch(__unused NSException *e){}
  };
- // After the engine's own reset (same main-queue turn), and once more shortly after in case it lands later.
+ // A second restore could overwrite an adjustment made immediately after switching.
  dispatch_async(dispatch_get_main_queue(),apply);
- dispatch_after(dispatch_time(DISPATCH_TIME_NOW,150*NSEC_PER_MSEC),dispatch_get_main_queue(),apply);
 }
 static void installPerMediaSettings(void){
  static BOOL done;if(done)return;
