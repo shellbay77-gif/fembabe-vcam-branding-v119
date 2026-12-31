@@ -42,7 +42,7 @@ static _Atomic uint64_t fbVideoChange;
 static uint64_t fbVideoNow(void){return clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1000000ull;}
 static void fbSetBuffer(id owner,SEL cmd,CVPixelBufferRef buffer){
  if(!fbLoadingVisit || fbLoadingVisit==atomic_load(&fbStillVisit))
-  atomic_store(&fbVideoChange,buffer?0:1);
+  if(!buffer)atomic_store(&fbVideoChange,1);
  if(buffer){
   NSMutableData *record=[NSMutableData dataWithLength:sizeof(FBStillState)];
   FBStillState *s=record.mutableBytes;
@@ -58,6 +58,12 @@ static void fbInstallStillVisit(Class provider){
  if(!m || fbSetBufferOriginal || strcmp(method_getTypeEncoding(m),"v24@0:8^{__CVBuffer=}16"))return;
  fbSetBufferOriginal=(void(*)(id,SEL,CVPixelBufferRef))method_getImplementation(m);
  method_setImplementation(m,(IMP)fbSetBuffer);
+}
+static uint64_t fbSourceVisit(CVPixelBufferRef source){
+ if(!source)return 0;
+ NSData *record=(__bridge NSData *)CVBufferGetAttachment(source,fbVisitTag,NULL);
+ if(![record isKindOfClass:NSData.class] || record.length!=sizeof(FBStillState))return 0;
+ uint64_t visit=0;memcpy(&visit,record.bytes,sizeof visit);return visit;
 }
 static BOOL fbResolveStill(uint64_t sampledVisit,CVPixelBufferRef source,BOOL *supported,double *z,double *x,double *y,int *angle){
  if(!source)return NO;

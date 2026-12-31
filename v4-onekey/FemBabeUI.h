@@ -1410,12 +1410,14 @@ static __thread int fbFrameAngle=-1;
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  uint64_t pending=atomic_load(&fbVideoChange);
  int frameAngle=pending>1?fbOutgoingAngle(pending,fbVideoNow()):-1;
+ uint64_t photoVisit=0;
  overrideCameraZoom=1;
  BOOL prezoomed=NO;FBViewRect region={0,0,1,1};
  CFDataRef tag=frame?(CFDataRef)CVBufferGetAttachment(frame,kFBPrezoomTag,NULL):NULL;
  if(tag&&CFGetTypeID(tag)==CFDataGetTypeID()&&CFDataGetLength(tag)==sizeof(FBPrezoomRecord)){
   FBPrezoomRecord rec;memcpy(&rec,CFDataGetBytePtr(tag),sizeof rec);
   CVPixelBufferRef source=(CVPixelBufferRef)CVBufferGetAttachment(frame,kFBPrezoomSource,NULL);
+  photoVisit=fbSourceVisit(source);
   double z=1,px=0,py=0;int rot=0;
   uint64_t sampledVisit=source?atomic_load(&fbStillVisit):0;
   BOOL supported=currentPrezoom(&z,&px,&py,&rot);
@@ -1453,15 +1455,22 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  int priorAngle=fbFrameAngle;
  fbFrameAngle=frameAngle;
  void *result=origSlotWrite(frame,seq);
+ if(photoVisit && photoVisit==atomic_load(&fbStillVisit) && frameAngle>=0 && pending>1)
+  atomic_compare_exchange_strong(&fbVideoChange,&pending,0);
  fbFrameAngle=priorAngle;
  overrideHeaderTransform=0;
  return result;
 }
 static void *headerValuesHook(float *zoom,float *panX,float *panY,int *rotation,int *flip,uint64_t *packed){
  void *result=origHeaderValues(zoom,panX,panY,rotation,flip,packed);
- if(fbFrameAngle>=0){
-  if(rotation)*rotation=fbFrameAngle;
-  if(packed && *packed)*packed=fbStillPackAngle(*packed,fbFrameAngle);
+ int angle=fbFrameAngle;
+ if(angle<0){
+  uint64_t pending=atomic_load(&fbVideoChange);
+  if(pending>1)angle=fbOutgoingAngle(pending,fbVideoNow());
+ }
+ if(angle>=0){
+  if(rotation)*rotation=angle;
+  if(packed && *packed)*packed=fbStillPackAngle(*packed,angle);
  }
  if(overrideHeaderTransform){             // this frame's pixels already carry the zoom/pan
   float cz=(float)(overrideCameraZoom>1?overrideCameraZoom:1);
