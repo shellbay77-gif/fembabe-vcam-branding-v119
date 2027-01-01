@@ -38,6 +38,7 @@
 #define K_NORPPG "com.fembabe.realism.norppg"
 #define K_NOGRAIN  "com.fembabe.realism.nograin"    // 1 = grain off (grain is ON by default)
 #define K_GRAINAMP "com.fembabe.realism.grainamp"   // live amplitude in thousandths (e.g. 12 -> 0.012); 0 = use default
+#define K_WARMUP   "com.fembabe.realism.warmupms"   // cold-start hold, ms; 0 = default (WARMUP_SEC). Set small (e.g. 1) to effectively disable.
 #define MAX_PIXELS (5 * 1000 * 1000)   // skip buffers bigger than ~5MP (the 12MP still capture); video preview is <2MP
 
 // --- calibration (iPhone 11-ish) ---
@@ -47,9 +48,12 @@
 #define RPPG_BPM      66.0       // resting heart rate
 #define PULSE_N       256        // pulse LUT resolution
 #define GRAIN_AMP     0.012      // default sensor-noise amplitude (~1.2% of full range), subtle + luma-modulated
+#define WARMUP_SEC    2.0        // hold the GPU pass off for the first N s of a cold session (engine cold-start ramp)
+#define SESSION_GAP   1.0        // a render gap larger than this starts a new (cold) session
 
 static os_log_t gLog;
-static int tOff = -1, tNoRppg = -1, tNoGrain = -1, tGrainAmp = -1;
+static int tOff = -1, tNoRppg = -1, tNoGrain = -1, tGrainAmp = -1, tWarmup = -1;
+static double gLastRender = 0.0, gSessionStart = 0.0;   // cold-session warmup tracking
 static IMP gOrigRender;
 
 static float   gPulse[PULSE_N];
@@ -155,7 +159,17 @@ static id fbApplyFilters(id imageIn) {
 // -[CIContext render:toCVPixelBuffer:bounds:colorSpace:]  (bounds = CGRect HFA in d0-d3, cs = x4)
 static void fb_render(id self, SEL _cmd, id image, id dstBuf, CGRect bounds, id cs) {
     id img = image;
-    if (fbState(tOff) != 1) img = fbApplyFilters(image);   // GPU filters on the input; no CPU buffer touch
+    // Cold-start warmup gate: on a fresh session (first frame, or after a >SESSION_GAP idle), the engine is still
+    // building its graph / loading the video asset reader and the feed stutters. Adding a per-frame GPU pass on top
+    // of that cold ramp makes it worse (confirmed: with realism off, cold first-open is smooth). So pass frames
+    // through untouched until the session has been running WARMUP_SEC, then engage. Warm sessions are unaffected.
+    double now = fbNow();
+    if (gLastRender == 0.0 || now - gLastRender > SESSION_GAP) gSessionStart = now;  // cold session start
+    gLastRender = now;
+    uint64_t wv = fbState(tWarmup);
+    double warmup = wv ? (double)wv / 1000.0 : WARMUP_SEC;
+    BOOL warmed = (now - gSessionStart) >= warmup;
+    if (warmed && fbState(tOff) != 1) img = fbApplyFilters(image);   // GPU filters on the input; no CPU buffer touch
     ((void (*)(id, SEL, id, id, CGRect, id))gOrigRender)(self, _cmd, img, dstBuf, bounds, cs);
 }
 
@@ -174,8 +188,23 @@ __attribute__((constructor)) static void FBRealismInit(void) {
         notify_register_check(K_NORPPG, &tNoRppg);
         notify_register_check(K_NOGRAIN, &tNoGrain);
         notify_register_check(K_GRAINAMP, &tGrainAmp);
+        notify_register_check(K_WARMUP, &tWarmup);
         fbBuildPulse();
         fbBuildGrain();
+        // Pre-compile the CoreImage filter chain (CIExposureAdjust + grain kernel -> Metal) off the critical path on a
+        // throwaway tiny image, so when the warmup gate engages mid-session there is no one-frame shader-compile hitch.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            @autoreleasepool {
+                @try {
+                    CIImage *dummy = [[CIImage imageWithColor:[CIColor colorWithRed:0.5 green:0.5 blue:0.5 alpha:1.0]]
+                                       imageByCroppingToRect:CGRectMake(0, 0, 16, 16)];
+                    CIImage *out = (CIImage *)fbApplyFilters(dummy);
+                    CIContext *ctx = [CIContext contextWithOptions:nil];
+                    CGImageRef cg = [ctx createCGImage:out fromRect:CGRectMake(0, 0, 16, 16)];
+                    if (cg) CGImageRelease(cg);
+                } @catch (__unused id e) {}
+            }
+        });
 
         Class ctx = objc_getClass("CIContext");
         SEL sel = @selector(render:toCVPixelBuffer:bounds:colorSpace:);
