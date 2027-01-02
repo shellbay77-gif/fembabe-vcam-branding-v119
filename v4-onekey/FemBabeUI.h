@@ -14,7 +14,6 @@
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import "FBStillVisit.h"
-static void fbMediaLoaded(void);
 #import "FBPhotoCache.h"
 #import "FBSelection.h"
 static IMP original,originalLogin;
@@ -1418,11 +1417,20 @@ static __thread FBWrite *fbWriting;
 // The startup timer remains the fallback if no frames arrive.
 static dispatch_source_t fbReadyTimer;
 static atomic_bool fbAwaitFirstFrame;
-// Loader completes before the first preview in a cold Gallery session.
-// Wake the existing serial validator. Never mark unverified media ready.
-static void fbMediaLoaded(void){
- if(!fbReadyTimer)return;
- dispatch_source_set_timer(fbReadyTimer,DISPATCH_TIME_NOW,NSEC_PER_SEC,100*NSEC_PER_MSEC);
+static dispatch_queue_t fbReadyQueue;
+static atomic_bool fbPublisherRunning,fbReadyPublished,fbProbePending;
+static unsigned fbProbesLeft; // only accessed on fbReadyQueue
+// Media selection and decoder creation can precede both the first frame and
+// camera configuration. Never publish on intent alone. Reuse the validator.
+static void fbProbeGalleryStartup(void){
+ if(!atomic_load(&fbPublisherRunning)||atomic_load(&fbReadyPublished)||
+    atomic_exchange(&fbProbePending,true))return;
+ dispatch_async(fbReadyQueue,^{
+  atomic_store(&fbProbePending,false);
+  if(atomic_load(&fbReadyPublished)||fbProbesLeft)return;
+  fbProbesLeft=10;
+  dispatch_source_set_timer(fbReadyTimer,DISPATCH_TIME_NOW,100*NSEC_PER_MSEC,10*NSEC_PER_MSEC);
+ });
 }
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  int frameAngle=-1;
@@ -1479,7 +1487,7 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  FBWrite *outer=fbWriting;fbWriting=&writing;
  void *result=origSlotWrite(frame,seq);
  if(frame && atomic_load(&fbAwaitFirstFrame) && atomic_exchange(&fbAwaitFirstFrame,false))
-  dispatch_source_set_timer(fbReadyTimer,DISPATCH_TIME_NOW,NSEC_PER_SEC,100*NSEC_PER_MSEC);
+  fbProbeGalleryStartup();
  fbWriting=outer;
  if(writing.visit && writing.sent.valid){
   os_unfair_lock_lock(&fbSwapLock);
@@ -1825,6 +1833,7 @@ static double galleryDecodeScale(double w,double h,double nativeW,double nativeH
 static int32_t decoderCreateHook(CFAllocatorRef allocator,const void *format,CFDictionaryRef spec,CFDictionaryRef attrs,const void *callback,void *out){
  uintptr_t caller=(uintptr_t)ptrauth_strip(__builtin_return_address(0),ptrauth_key_return_address);
  if(caller!=galleryDecoderReturn||!format||!attrs||!fbFormatDims)return origDecoderCreate(allocator,format,spec,attrs,callback,out);
+ fbProbeGalleryStartup();
  NSDictionary *a=(__bridge NSDictionary *)attrs;
  id wv=a[(__bridge NSString *)kCVPixelBufferWidthKey],hv=a[(__bridge NSString *)kCVPixelBufferHeightKey];
  if(![wv isKindOfClass:NSNumber.class]||![hv isKindOfClass:NSNumber.class])return origDecoderCreate(allocator,format,spec,attrs,callback,out);
@@ -2097,6 +2106,7 @@ static void setLastMediaKeyHook(id self,SEL cmd,id key){
   os_unfair_lock_unlock(&fbSwapLock);
  }
  ((void(*)(id,SEL,id))origSetLastMediaKey)(self,cmd,key);
+ if(visit && key)fbProbeGalleryStartup();
  if(!switching)return;
  NSDictionary *saved=perMediaStore[key];
  if(![saved isKindOfClass:NSDictionary.class])saved=@{@"currentRotation":@0,@"currentZoom":@1,@"currentPanX":@0,@"currentPanY":@0};
@@ -2133,27 +2143,34 @@ static void startReadinessPublisher(void){
  timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,q);
  dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,15*(int64_t)NSEC_PER_SEC),NSEC_PER_SEC,100*NSEC_PER_MSEC);   // not during SpringBoard start-up
  dispatch_source_set_event_handler(timer,^{
-  if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
+  BOOL registered=token>=0||notify_register_check(FB_READY_NOTIFY,&token)==NOTIFY_STATUS_OK;
+  if(!registered)token=-1;
   BOOL ready=NO;
-  @try{
+  if(registered)@try{
    BOOL gallery=galleryReady();
    if(gallery)fbNoteGalleryReady();
    ready=(gallery||remoteLinkReady()||remoteStreamReady());
   }@catch(__unused NSException *e){ready=NO;}
+  BOOL published=NO;
   if(ready){
    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
-   if(notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK){
-    lastReady=1;
-    atomic_store(&fbAwaitFirstFrame,false);
-   }
-  }else if(lastReady!=0){
-   if(lastReady==1)atomic_store(&fbAwaitFirstFrame,true);
+   published=notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK;
+   if(published)lastReady=1;
+  }else if(registered&&lastReady!=0){
    if(notify_set_state(token,0)==NOTIFY_STATUS_OK)lastReady=0;
+  }
+  BOOL wasPublished=atomic_exchange(&fbReadyPublished,published);
+  if(published||wasPublished)atomic_store(&fbAwaitFirstFrame,!published);
+  if(fbProbesLeft && (published||!--fbProbesLeft)){
+   fbProbesLeft=0;
+   dispatch_source_set_timer(fbReadyTimer,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC),NSEC_PER_SEC,100*NSEC_PER_MSEC);
   }
  });
  fbReadyTimer=timer;
+ fbReadyQueue=q;
  atomic_store(&fbAwaitFirstFrame,true);
  dispatch_resume(timer);
+ atomic_store(&fbPublisherRunning,true);
 }
 // ---- end gallery readiness ----
 static void install(unsigned attempt){

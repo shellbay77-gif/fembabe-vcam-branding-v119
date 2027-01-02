@@ -215,7 +215,6 @@ static void fbLoadScoped(id obj,SEL sel,id path){
  fbLoadingVisit=atomic_load(&fbStillVisit);
  @try {fbOriginalLoad(obj,sel,path);}
  @finally {fbLoadingVisit=previousVisit;atomic_fetch_sub(&fbLoadsActive,1);fbLoadStamp=previous;}
- if(path && !previousVisit)fbMediaLoaded();
 #else
  @try {fbOriginalLoad(obj,sel,path);}
  @finally {atomic_fetch_sub(&fbLoadsActive,1);fbLoadStamp=previous;}
