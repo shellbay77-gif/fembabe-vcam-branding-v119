@@ -49,11 +49,15 @@
 #define PULSE_N       256        // pulse LUT resolution
 #define GRAIN_AMP     0.012      // default sensor-noise amplitude (~1.2% of full range), subtle + luma-modulated
 #define WARMUP_SEC    2.0        // hold the GPU pass off for the first N s of a cold session (engine cold-start ramp)
-#define SESSION_GAP   1.0        // a render gap larger than this starts a new (cold) session
+#include "PreviewStartup.h"
+#include <os/lock.h>
 
 static os_log_t gLog;
 static int tOff = -1, tNoRppg = -1, tNoGrain = -1, tGrainAmp = -1, tWarmup = -1;
-static double gLastRender = 0.0, gSessionStart = 0.0;   // cold-session warmup tracking
+static FBStartup streams[4];
+static os_unfair_lock startupLock=OS_UNFAIR_LOCK_INIT;
+static atomic_int preparation;
+static void prepareEffects(void);
 static IMP gOrigRender;
 
 static float   gPulse[PULSE_N];
@@ -61,7 +65,7 @@ static CIColorKernel *gGrain;    // compiled once at load; GPU per-pixel noise, 
 
 static double fbNow(void) {
     static mach_timebase_info_data_t tb;
-    if (tb.denom == 0) mach_timebase_info(&tb);
+    static dispatch_once_t once; dispatch_once(&once, ^{ mach_timebase_info(&tb); });
     return (double)mach_absolute_time() * (double)tb.numer / (double)tb.denom / 1e9;
 }
 static uint64_t fbState(int tok) {
@@ -159,18 +163,46 @@ static id fbApplyFilters(id imageIn) {
 // -[CIContext render:toCVPixelBuffer:bounds:colorSpace:]  (bounds = CGRect HFA in d0-d3, cs = x4)
 static void fb_render(id self, SEL _cmd, id image, id dstBuf, CGRect bounds, id cs) {
     id img = image;
-    // Cold-start warmup gate: on a fresh session (first frame, or after a >SESSION_GAP idle), the engine is still
-    // building its graph / loading the video asset reader and the feed stutters. Adding a per-frame GPU pass on top
-    // of that cold ramp makes it worse (confirmed: with realism off, cold first-open is smooth). So pass frames
-    // through untouched until the session has been running WARMUP_SEC, then engage. Warm sessions are unaffected.
-    double now = fbNow();
-    if (gLastRender == 0.0 || now - gLastRender > SESSION_GAP) gSessionStart = now;  // cold session start
-    gLastRender = now;
-    uint64_t wv = fbState(tWarmup);
-    double warmup = wv ? (double)wv / 1000.0 : WARMUP_SEC;
-    BOOL warmed = (now - gSessionStart) >= warmup;
-    if (warmed && fbState(tOff) != 1) img = fbApplyFilters(image);   // GPU filters on the input; no CPU buffer touch
+    if (dstBuf && bounds.size.width>=240 && bounds.size.height>=240 &&
+        bounds.size.width*bounds.size.height<=MAX_PIXELS && fbState(tOff)!=1) {
+        uintptr_t key=(uintptr_t)(__bridge void *)self;
+        uint64_t ms=fbState(tWarmup);
+        double now=fbNow();
+        os_unfair_lock_lock(&startupLock);
+        FBStartup *slot=&streams[0];
+        for(unsigned i=0;i<4;i++){
+            if(streams[i].context==key){slot=&streams[i];break;}
+            if(streams[i].last<slot->last)slot=&streams[i];
+        }
+        bool ready=fbStartupTick(slot,key,now,ms?(double)ms/1000.0:WARMUP_SEC);
+        os_unfair_lock_unlock(&startupLock);
+        if(ready){
+            int status=atomic_load(&preparation);
+            if(status==2)img=fbApplyFilters(image);
+            else if(status==0)prepareEffects();
+        }
+    }
     ((void (*)(id, SEL, id, id, CGRect, id))gOrigRender)(self, _cmd, img, dstBuf, bounds, cs);
+}
+
+// Schedule once, only after a stable preview. Never wait for compilation on a frame.
+static void prepareEffects(void){
+    int idle=0;
+    if(!atomic_compare_exchange_strong(&preparation,&idle,1))return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY,0), ^{
+        @autoreleasepool {
+            @try {
+                fbBuildPulse();
+                fbBuildGrain();
+                CIImage *sample=[[CIImage imageWithColor:[CIColor colorWithRed:0.5 green:0.5 blue:0.5 alpha:1.0]]
+                    imageByCroppingToRect:CGRectMake(0,0,16,16)];
+                CIContext *ctx=[CIContext contextWithOptions:nil];
+                CGImageRef cg=[ctx createCGImage:fbApplyFilters(sample) fromRect:CGRectMake(0,0,16,16)];
+                if(cg)CGImageRelease(cg);
+                atomic_store(&preparation,2);
+            } @catch (__unused id e) { atomic_store(&preparation,-1); }
+        }
+    });
 }
 
 __attribute__((constructor)) static void FBRealismInit(void) {
@@ -189,23 +221,6 @@ __attribute__((constructor)) static void FBRealismInit(void) {
         notify_register_check(K_NOGRAIN, &tNoGrain);
         notify_register_check(K_GRAINAMP, &tGrainAmp);
         notify_register_check(K_WARMUP, &tWarmup);
-        fbBuildPulse();
-        fbBuildGrain();
-        // Pre-compile the CoreImage filter chain (CIExposureAdjust + grain kernel -> Metal) off the critical path on a
-        // throwaway tiny image, so when the warmup gate engages mid-session there is no one-frame shader-compile hitch.
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            @autoreleasepool {
-                @try {
-                    CIImage *dummy = [[CIImage imageWithColor:[CIColor colorWithRed:0.5 green:0.5 blue:0.5 alpha:1.0]]
-                                       imageByCroppingToRect:CGRectMake(0, 0, 16, 16)];
-                    CIImage *out = (CIImage *)fbApplyFilters(dummy);
-                    CIContext *ctx = [CIContext contextWithOptions:nil];
-                    CGImageRef cg = [ctx createCGImage:out fromRect:CGRectMake(0, 0, 16, 16)];
-                    if (cg) CGImageRelease(cg);
-                } @catch (__unused id e) {}
-            }
-        });
-
         Class ctx = objc_getClass("CIContext");
         SEL sel = @selector(render:toCVPixelBuffer:bounds:colorSpace:);
         Method m = ctx ? class_getInstanceMethod(ctx, sel) : NULL;

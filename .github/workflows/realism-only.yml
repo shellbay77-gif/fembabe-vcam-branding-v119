@@ -6,6 +6,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - run: xcrun clang -Wall -Wextra -Werror v4-onekey/startup_test.c -o startup_test && ./startup_test </dev/null
       - run: brew install ldid
       - name: Compile signed arm64e camera realism pass (grain/drift/rPPG; FemBabeRealism)
         run: |
