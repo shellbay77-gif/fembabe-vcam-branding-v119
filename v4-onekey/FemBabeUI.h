@@ -1413,6 +1413,10 @@ static BOOL redrawStill(CVPixelBufferRef frame,CVPixelBufferRef source,double z,
 static __thread int fbFrameAngle=-1;
 typedef struct {uint64_t visit;FBFraming sent;} FBWrite;
 static __thread FBWrite *fbWriting;
+// Publish on first media activity without touching providers on the frame thread.
+// The startup timer remains the fallback if no frames arrive.
+static dispatch_source_t fbReadyTimer;
+static atomic_bool fbAwaitFirstFrame;
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  int frameAngle=-1;
  uint64_t photoVisit=0;
@@ -1467,6 +1471,8 @@ static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  FBWrite writing={.visit=photoVisit?:videoVisit};
  FBWrite *outer=fbWriting;fbWriting=&writing;
  void *result=origSlotWrite(frame,seq);
+ if(frame && atomic_load(&fbAwaitFirstFrame) && atomic_exchange(&fbAwaitFirstFrame,false))
+  dispatch_source_set_timer(fbReadyTimer,DISPATCH_TIME_NOW,NSEC_PER_SEC,100*NSEC_PER_MSEC);
  fbWriting=outer;
  if(writing.visit && writing.sent.valid){
   os_unfair_lock_lock(&fbSwapLock);
@@ -2120,6 +2126,7 @@ static void startReadinessPublisher(void){
  timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,q);
  dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,15*(int64_t)NSEC_PER_SEC),NSEC_PER_SEC,100*NSEC_PER_MSEC);   // not during SpringBoard start-up
  dispatch_source_set_event_handler(timer,^{
+  atomic_store(&fbAwaitFirstFrame,false);
   if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
   BOOL ready=NO;
   @try{
@@ -2134,6 +2141,8 @@ static void startReadinessPublisher(void){
    if(notify_set_state(token,0)==NOTIFY_STATUS_OK)lastReady=0;
   }
  });
+ fbReadyTimer=timer;
+ atomic_store(&fbAwaitFirstFrame,true);
  dispatch_resume(timer);
 }
 // ---- end gallery readiness ----
