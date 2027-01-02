@@ -14,6 +14,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import "FBStillVisit.h"
+static void fbMediaLoaded(void);
 #import "FBPhotoCache.h"
 #import "FBSelection.h"
 static IMP original,originalLogin;
@@ -1417,6 +1418,12 @@ static __thread FBWrite *fbWriting;
 // The startup timer remains the fallback if no frames arrive.
 static dispatch_source_t fbReadyTimer;
 static atomic_bool fbAwaitFirstFrame;
+// Loader completes before the first preview in a cold Gallery session.
+// Wake the existing serial validator. Never mark unverified media ready.
+static void fbMediaLoaded(void){
+ if(!fbReadyTimer)return;
+ dispatch_source_set_timer(fbReadyTimer,DISPATCH_TIME_NOW,NSEC_PER_SEC,100*NSEC_PER_MSEC);
+}
 static void *slotWriteHook(CVPixelBufferRef frame,uint64_t seq){
  int frameAngle=-1;
  uint64_t photoVisit=0;
@@ -2126,7 +2133,6 @@ static void startReadinessPublisher(void){
  timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,q);
  dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,15*(int64_t)NSEC_PER_SEC),NSEC_PER_SEC,100*NSEC_PER_MSEC);   // not during SpringBoard start-up
  dispatch_source_set_event_handler(timer,^{
-  atomic_store(&fbAwaitFirstFrame,false);
   if(token<0&&notify_register_check(FB_READY_NOTIFY,&token)!=NOTIFY_STATUS_OK){token=-1;return;}
   BOOL ready=NO;
   @try{
@@ -2136,8 +2142,12 @@ static void startReadinessPublisher(void){
   }@catch(__unused NSException *e){ready=NO;}
   if(ready){
    uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/100000000ull;
-   if(notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK)lastReady=1;
+   if(notify_set_state(token,(generation<<32)|(now&0xffffffffull))==NOTIFY_STATUS_OK){
+    lastReady=1;
+    atomic_store(&fbAwaitFirstFrame,false);
+   }
   }else if(lastReady!=0){
+   if(lastReady==1)atomic_store(&fbAwaitFirstFrame,true);
    if(notify_set_state(token,0)==NOTIFY_STATUS_OK)lastReady=0;
   }
  });
